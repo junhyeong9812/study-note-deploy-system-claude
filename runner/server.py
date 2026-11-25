@@ -63,6 +63,11 @@ def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note
     print(f"{request_id}:{SERVER_NAME}:run {' '.join(fields)}", flush=True)
 
 
+def log_internal_error(request_id, path, error):
+    # 예외의 글에는 환경 · 경로가 섞일 수 있다 — 종류의 이름만
+    print(f"{request_id}:{SERVER_NAME}:internal_error path={path} type={type(error).__name__}", flush=True)
+
+
 def resolve_claude_path(claude_path):
     """뜰 때 한 번 절대 경로로 — 이름은 PATH 에서, 상대 경로는 뜬 자리 기준. 헬스와 호출이 이 한 값을 쓴다.
 
@@ -159,8 +164,7 @@ class RunnerHandler(BaseHTTPRequestHandler):
                 raise
             except Exception as error:
                 # 예외 글에는 환경 · 경로가 섞일 수 있다 — 응답은 고정된 코드, 로그는 종류의 이름만
-                print(f"{self.request_id}:{SERVER_NAME}:internal_error path={self.path} type={type(error).__name__}",
-                      flush=True)
+                log_internal_error(self.request_id, self.path, error)
                 status, document = 500, failure("internal")
             self.finish_reading()
         except ConnectionCut:
@@ -283,7 +287,9 @@ class RunnerHandler(BaseHTTPRequestHandler):
         started = time.monotonic()
         try:
             result = run_claude(self.server.claude_path, purpose, prompt, config.oauth_token)
-        except Exception:
+        except Exception as error:
+            # 띄우다 실패한 것(사전 검사 뒤)도 여기 — 부른 쪽이 닫힌 쪽이라 failed 로 센다
+            log_internal_error(request_id, self.path, error)
             result = ClaudeResult(result="failed", error_code="internal")
         duration_ms = int((time.monotonic() - started) * 1000)
         note = None

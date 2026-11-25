@@ -37,6 +37,9 @@ def own_ledger_directory(ledger_path, user_id, group_id):
     if os.geteuid() != 0:
         return
     directory = os.path.dirname(os.path.abspath(ledger_path))
+    # 경로에 링크가 있으면 root 가 링크 너머의 것을 내줄 수 있다 — 아무것도 바꾸지 않고 알린다(main 이 한 줄 찍고 뜬다)
+    if os.path.realpath(directory) != directory:
+        raise OSError("장부 폴더의 경로에 심볼릭 링크가 있다 — 소유를 맞추지 않는다")
     os.makedirs(directory, exist_ok=True)
     os.chown(directory, user_id, group_id, follow_symlinks=False)
     for suffix in LEDGER_FILE_SUFFIXES:
@@ -46,11 +49,15 @@ def own_ledger_directory(ledger_path, user_id, group_id):
 
 
 def home_directory(user_id):
-    """그 사용자의 홈(passwd) — 없거나 쓸 수 없으면 임시 폴더 뿌리. claude 가 HOME 을 넘겨받는다."""
+    """그 사용자의 홈(passwd) — 없거나 쓸 수 없으면 임시 폴더 뿌리 안에 새로 만든 0700 폴더.
+
+    내려간 뒤에 부른다 — 새 폴더는 내려간 사용자의 것이다. claude 가 HOME 을 넘겨받는다.
+    접두를 claude-runner- 로 하지 않는다(다시 뜰 때 남은 작업 폴더로 보고 지운다).
+    """
     try:
         home = pwd.getpwuid(user_id).pw_dir
     except KeyError:
         home = None
     if home and os.path.isdir(home) and os.access(home, os.W_OK):
         return home
-    return tempfile.gettempdir()
+    return tempfile.mkdtemp(prefix="claude-home-")
