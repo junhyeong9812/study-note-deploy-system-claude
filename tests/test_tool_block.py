@@ -274,3 +274,49 @@ class PurposeTimeoutIsUsedTest(RunnerTestCase):
         started = time.monotonic()
         self.assert_error(self.run_claude(), 504, "timeout")
         self.assertGreaterEqual(time.monotonic() - started, 3.5, "용도의 시간 상한보다 먼저 끊었다")
+
+
+class ExchangeFailureTest(RunnerTestCase):
+    """claude 와 주고받는 도중 예기치 않은 예외가 나도 프로세스 그룹을 끝낸다 — 기다리느라 실행 자리를 붙잡지 않는다.
+
+    주고받기(runner.claude_process.exchange)가 쓰는 selectors.DefaultSelector 를 바꿔치기해 select 에서 예외를 낸다.
+    가짜는 자식을 띄워 표준 출력을 쥐게 한 뒤 10초 잔다(자식은 30초).
+    """
+
+    def exploding_selector_class(self):
+        from runner import claude_process
+        original = claude_process.selectors.DefaultSelector
+
+        class ExplodingSelector(original):
+            def select(self, timeout=None):
+                time.sleep(0.8)      # 가짜가 뜨고 자식을 띄울 틈
+                raise RuntimeError("selector failed by test")
+
+        return mock.patch.object(claude_process.selectors, "DefaultSelector", ExplodingSelector)
+
+    def test_exception_while_exchanging_ends_the_process_group_and_frees_the_runner(self):
+        self.set_mode("grandchild_sleep")
+        started = time.monotonic()
+        with self.exploding_selector_class(), self.captured_output():
+            result = self.run_claude(request_id="exchange-failure-1")
+        elapsed = time.monotonic() - started
+        self.assert_error(result, 500, "internal")
+        self.assertLess(elapsed, 5, f"주고받기의 예외 뒤 claude 가 끝나기를 기다렸다({elapsed:.1f}초 — 가짜는 10초 잔다)")
+        claude_id = self.records()[0]["pid"]
+        self.wait_until(lambda: process_state(claude_id) is None, 3,
+                        f"주고받기의 예외 뒤 claude 프로세스({claude_id})가 남아 있다")
+        self.wait_until(lambda: os.path.exists(self.grandchild_path), 2, "가짜가 자식을 띄우지 못했다")
+        with open(self.grandchild_path, encoding="utf-8") as grandchild_file:
+            grandchild_id = int(grandchild_file.read())
+        self.wait_until(lambda: process_state(grandchild_id) in (None, "Z"), 3,
+                        f"주고받기의 예외 뒤 claude 가 띄운 프로세스({grandchild_id})가 살아 있다")
+        self.set_mode("json")
+        status, payload = self.run_claude(request_id="after-exchange-failure")
+        self.assertEqual(status, 200, f"주고받기의 예외 뒤 실행 자리가 풀리지 않았다: {payload}")
+
+    def test_exception_while_exchanging_is_a_counted_failure(self):
+        self.set_mode("grandchild_sleep")
+        with self.exploding_selector_class(), self.captured_output():
+            self.run_claude(request_id="exchange-failure-2")
+        rows = {row["request_id"]: row["result"] for row in self.usage()["recent"]}
+        self.assertEqual(rows.get("exchange-failure-2"), "failed", f"장부의 결과가 failed 가 아니다: {rows}")

@@ -5,6 +5,8 @@
 """
 import os
 import re
+import shutil
+from unittest import mock
 
 from tests.runner_test_case import RunnerTestCase
 
@@ -83,3 +85,44 @@ class ClaudeUnavailableRunTest(UnavailableClaudeMixin, RunnerTestCase):
         os.chmod(self.fake_claude_path, 0o755)
         status, payload = self.run_claude()
         self.assertEqual(status, 200, f"띄우지 못한 호출이 상한을 썼다: {payload}")
+
+
+class ClaudePathResolvedAtStartTest(RunnerTestCase):
+    """설정의 claude 경로(상대 경로 · PATH 의 이름)는 뜰 때 한 번 절대 경로로 정한다 — 헬스의 판정과 실제로 띄우는 길이
+    같은 경로를 쓴다. 뜬 뒤에 작업 폴더 · PATH 가 바뀌어도 그 경로 그대로다(claude 는 빈 임시 폴더에서 돈다)."""
+
+    def copy_fake_to(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        shutil.copy2(self.fake_claude_path, path)
+        return path
+
+    def assert_health_and_run_agree_on_available(self):
+        status, payload = self.health()
+        self.assertEqual((status, payload["claude_available"]), (200, True), f"헬스가 claude 를 띄울 수 없다고 한다: {payload}")
+        run_status, run_payload = self.run_claude()
+        self.assertEqual(run_status, 200, f"헬스는 띄울 수 있다는데 호출은 띄우지 못했다: {run_payload}")
+        entries = self.records()
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(os.path.isabs(entries[0]["executable_path"]),
+                        f"claude 를 절대 경로가 아닌 경로로 띄웠다: {entries[0]['executable_path']!r}")
+
+    def test_relative_path_is_fixed_at_start(self):
+        # 서버가 뜬 자리(작업 폴더) 기준의 상대 경로 — 빈 임시 폴더 기준으로는 없다
+        self.copy_fake_to(os.path.join(self.launch_directory, "relative-bin", "claude"))
+        self.restart_server(claude_path=os.path.join("relative-bin", "claude"))
+        os.chdir(self.work_root)       # 뜬 뒤에 작업 폴더가 바뀌어도 뜰 때 정한 경로 그대로다
+        self.assert_health_and_run_agree_on_available()
+
+    def test_name_on_path_is_fixed_at_start(self):
+        directory = os.path.join(self.work_root, "path-bin")
+        self.copy_fake_to(os.path.join(directory, "claude-fake-on-path"))
+        with mock.patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ.get("PATH", "")}):
+            self.restart_server(claude_path="claude-fake-on-path")
+        # PATH 가 돌아간 뒤에도 뜰 때 찾은 경로로 띄운다
+        self.assert_health_and_run_agree_on_available()
+
+    def test_relative_path_missing_at_start_is_unavailable_in_both(self):
+        self.restart_server(claude_path=os.path.join("missing-bin", "claude"))
+        status, payload = self.health()
+        self.assertEqual((status, payload["status"]), (503, "claude_unavailable"))
+        self.assert_error(self.run_claude(), 503, "claude_unavailable")

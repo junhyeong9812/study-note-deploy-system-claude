@@ -6,6 +6,7 @@
 import json
 import re
 import socket
+import sqlite3
 import struct
 import threading
 
@@ -212,3 +213,41 @@ class ClientDisconnectTest(RunnerTestCase):
             status, payload = self.run_claude(request_id="after-abandon")
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["data"]["text"], FAKE_ANSWER.strip())
+
+
+class InternalErrorLogTest(RunnerTestCase):
+    """라우트 안의 예기치 않은 예외 — 500 internal 과 표준 출력 한 줄
+    `<요청ID 또는 ->:claude-runner:internal_error path=<경로> type=<예외 종류의 이름>`. 예외의 글 · traceback 은 싣지 않는다."""
+
+    BROKEN_USAGE_TEXT = "BROKEN-USAGE-MARKER not json"
+
+    def break_usage_column(self):
+        # 장부의 usage 칸을 JSON 이 아닌 글로 — GET /usage 가 그 줄을 읽다 예외를 낸다
+        self.run_claude(request_id="broken-usage-1")
+        connection = sqlite3.connect(self.ledger_path)
+        try:
+            with connection:
+                connection.execute("UPDATE calls SET usage = ?", (self.BROKEN_USAGE_TEXT,))
+        finally:
+            connection.close()
+
+    def test_unexpected_exception_in_route_is_500_with_one_log_line(self):
+        self.break_usage_column()
+        with self.captured_output() as (standard_output, standard_error):
+            result = self.settings_request("GET", "/usage")
+        self.assert_error(result, 500, "internal")
+        output, error_output = standard_output.getvalue(), standard_error.getvalue()
+        lines = [line for line in output.splitlines() if ":internal_error" in line]
+        self.assertEqual(len(lines), 1, f"예기치 않은 예외의 로그 줄이 하나가 아니다: {output.splitlines()}")
+        self.assertRegex(lines[0], r"^-:claude-runner:internal_error path=/usage type=[A-Za-z_][A-Za-z0-9_]*$")
+        for leaked in (self.BROKEN_USAGE_TEXT, "Expecting value", "Traceback"):
+            self.assertNotIn(leaked, output, f"로그에 예외의 글이 있다({leaked})")
+            self.assertNotIn(leaked, error_output, f"표준 오류에 예외의 글이 있다({leaked})")
+        self.assertNotIn(self.BROKEN_USAGE_TEXT, json.dumps(result[1]), "응답에 예외의 글이 있다")
+
+    def test_server_answers_normally_after_an_internal_error(self):
+        self.break_usage_column()
+        with self.captured_output():
+            self.settings_request("GET", "/usage")
+        status, payload = self.health()
+        self.assertEqual(status, 200, payload)

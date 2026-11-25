@@ -84,6 +84,8 @@ entry = {
     "stdin_head_hex": None if standard_input is None else standard_input[:4096].hex(),
     "file_mentions_setting": os.environ.get("CLAUDE_CODE_DISABLE_FILE_MENTIONS"),
     "argv": sys.argv[1:],
+    # 실행 자리가 띄울 때 준 경로 그대로(해석기가 받은 스크립트 경로) — 절대 경로인지 본다
+    "executable_path": sys.argv[0],
     "cwd": os.path.realpath(working_directory),
     "listing": sorted(os.listdir(working_directory)),
     "environment_names": sorted(os.environ),

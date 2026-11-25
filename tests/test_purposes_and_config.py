@@ -59,11 +59,12 @@ class RunnerConfigTest(unittest.TestCase):
         self.assertEqual(config.ledger_path, "/data/claude-runner.sqlite3")
         self.assertEqual(config.claude_path, "claude")
 
-    def test_connection_limits_default_to_fifteen_seconds_and_thirty_two_connections(self):
-        # 요청 하나(머리글 + 본문)를 받는 전체 기한과 동시에 처리하는 연결 수의 상한 — 테스트는 설정으로 줄인다
+    def test_connection_limits_default_to_fifteen_seconds_sixty_four_in_all_and_eight_per_client(self):
+        # 요청 하나(머리글 + 본문)를 받는 전체 기한 · 동시에 처리하는 연결 수의 전체 상한 · 출발지 주소마다의 상한
         config = RunnerConfig.from_environment({})
         self.assertEqual(config.request_deadline_seconds, 15)
-        self.assertEqual(config.max_connections, 32)
+        self.assertEqual(config.max_connections, 64)
+        self.assertEqual(config.max_connections_per_client, 8)
 
     def test_from_environment_does_not_read_process_environment(self):
         os.environ["CLAUDE_RUNNER_SECRET"] = "from-process"
@@ -87,12 +88,23 @@ class RepositoryLayoutTest(unittest.TestCase):
         test_stage = re.split(r"(?im)^FROM\s", test_stage, maxsplit=1)[0]
         self.assertRegex(test_stage, r"(?m)^RUN\s.*python3?\s+-m\s+unittest", "test 단계가 unittest 를 돌리지 않는다")
 
-    def test_final_stage_runs_as_non_root(self):
+    def test_final_stage_has_no_user_so_init_runs_as_root(self):
+        # 컨테이너와 1번 프로세스(init)는 root — init 이 일반 사용자로 돌면 같은 사용자의 claude 가
+        # /proc/1/environ 에서 비밀값을 읽는다. 일반 사용자로 내려가는 것은 서버 자신이 한다(runner.privileges).
         dockerfile = self.read("Dockerfile")
         final_stage = re.split(r"(?im)^FROM\s", dockerfile)[-1]
         users = re.findall(r"(?im)^USER\s+(\S+)", final_stage)
-        self.assertTrue(users, "마지막 단계에 USER 가 없다(root 로 돈다)")
-        self.assertNotIn(users[-1], ("root", "0"))
+        self.assertEqual(users, [], f"마지막 단계에 USER 가 있다(init 이 그 사용자로 돈다): {users}")
+
+    def test_test_stage_runs_unittest_as_non_root(self):
+        # root 로 돌면 "덤프 불가면 환경 파일의 소유자가 root" 같은 테스트가 늘 통과한다
+        dockerfile = self.read("Dockerfile")
+        test_stage = re.split(r"(?im)^FROM\s+\S+\s+AS\s+test\s*$", dockerfile, maxsplit=1)[1]
+        test_stage = re.split(r"(?im)^FROM\s", test_stage, maxsplit=1)[0]
+        before_unittest = re.split(r"(?m)^RUN\s.*python3?\s+-m\s+unittest", test_stage, maxsplit=1)[0]
+        users = re.findall(r"(?im)^USER\s+(\S+)", before_unittest)
+        self.assertTrue(users, "test 단계가 unittest 앞에 USER 를 두지 않았다(root 로 돈다)")
+        self.assertNotIn(users[-1].split(":")[0], ("root", "0"), f"test 단계의 USER 가 root 다: {users[-1]}")
 
     def test_env_example_lists_names_without_values(self):
         example = self.read(".env.example")

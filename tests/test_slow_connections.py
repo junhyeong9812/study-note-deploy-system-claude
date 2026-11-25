@@ -1,9 +1,13 @@
 """느린 연결이 스레드를 붙잡지 못한다 — 요청 하나(머리글 + 본문)를 받는 전체 기한 · 동시에 처리하는 연결 수의 상한.
 
-기한(기본 15초)과 상한(기본 32)은 설정 `request_deadline_seconds` · `max_connections` 로 바꿀 수 있다 —
-테스트는 1.5초 · 4개로 줄인다. 기한은 읽기 한 번의 제한이 아니라 요청 하나 전체의 것이다:
-조금씩 계속 보내는 연결도 기한이 지나면 닫힌다. 상한을 넘는 연결은 읽지도 답하지도 않고 바로 닫는다.
+기한(기본 15초) · 전체 상한(기본 64) · 출발지 주소마다의 상한(기본 8)은 설정 `request_deadline_seconds` ·
+`max_connections` · `max_connections_per_client` 로 바꿀 수 있다 — 테스트는 줄여서 쓴다.
+기한은 읽기 한 번의 제한이 아니라 요청 하나 전체의 것이다: 조금씩 계속 보내는 연결도 기한이 지나면 닫힌다.
+상한을 넘는 연결은 읽지도 답하지도 않고 바로 닫는다. 한 주소가 자기 몫을 다 써도 다른 주소의 연결은 받는다.
+출발지를 여럿 만드는 법: 리눅스의 루프백 대역(127.0.0.0/8)의 127.0.0.2 · 127.0.0.3 으로 바인드한 소켓.
 """
+import http.client
+import json
 import select
 import socket
 import threading
@@ -35,7 +39,9 @@ def closed_by_peer(connection):
 class SlowConnectionTest(RunnerTestCase):
     def setUp(self):
         super().setUp()
-        self.restart_server(request_deadline_seconds=DEADLINE_SECONDS, max_connections=MAX_CONNECTIONS)
+        # 이 클래스는 전체 상한만 본다 — 주소마다의 상한은 전체와 같게 둔다
+        self.restart_server(request_deadline_seconds=DEADLINE_SECONDS, max_connections=MAX_CONNECTIONS,
+                            max_connections_per_client=MAX_CONNECTIONS)
         self.connections = []
         self.addCleanup(self.close_connections)
 
@@ -43,8 +49,8 @@ class SlowConnectionTest(RunnerTestCase):
         for connection in self.connections:
             connection.close()
 
-    def open_connection(self, first_bytes=b""):
-        connection = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+    def open_connection(self, first_bytes=b"", source="127.0.0.1"):
+        connection = socket.create_connection(("127.0.0.1", self.port), timeout=5, source_address=(source, 0))
         self.connections.append(connection)
         if first_bytes:
             connection.sendall(first_bytes)
@@ -130,3 +136,93 @@ class SlowConnectionTest(RunnerTestCase):
                         f"{threading.active_count()})")
         for connection in self.connections:
             self.assertTrue(closed_by_peer(connection), "기한이 지났는데 서버가 연결을 닫지 않았다")
+
+
+def assert_closed_at_once(test_case, connection, message):
+    """보낸 요청에 답하지 않고 1초 안에 닫혔는가."""
+    connection.settimeout(1.0)
+    started = time.monotonic()
+    try:
+        data = connection.recv(65536)
+    except socket.timeout:
+        test_case.fail(f"{message}: 1초 안에 닫히지 않았다")
+    except OSError:
+        data = b""
+    test_case.assertFalse(data.startswith(b"HTTP/1.0 200") or data.startswith(b"HTTP/1.1 200"), f"{message}: 헬스가 답했다")
+    test_case.assertLess(time.monotonic() - started, 1.0)
+
+
+PER_CLIENT_LIMIT = 3
+TOTAL_LIMIT = 6
+
+
+class PerClientConnectionLimitTest(RunnerTestCase):
+    """출발지 주소마다 상한 — 인증 없는 클라이언트 하나가 연결을 다 채워 헬스와 호출을 막지 못한다."""
+
+    open_connection = SlowConnectionTest.open_connection
+    close_connections = SlowConnectionTest.close_connections
+
+    def setUp(self):
+        super().setUp()
+        self.restart_server(request_deadline_seconds=DEADLINE_SECONDS, max_connections=TOTAL_LIMIT,
+                            max_connections_per_client=PER_CLIENT_LIMIT)
+        self.connections = []
+        self.addCleanup(self.close_connections)
+
+    def fill(self, source, count):
+        for _ in range(count):
+            self.open_connection(b"GET /health HTTP/1.1\r\n", source=source)
+        time.sleep(0.3)      # 서버가 모두 받아들일 틈
+
+    def health_from(self, source):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3, source_address=(source, 0))
+        try:
+            connection.request("GET", "/health")
+            return connection.getresponse().status
+        except OSError:
+            return None
+        finally:
+            connection.close()
+
+    def test_connection_over_the_share_of_one_address_is_closed_at_once(self):
+        self.fill("127.0.0.1", PER_CLIENT_LIMIT)
+        extra = self.open_connection(b"GET /health HTTP/1.1\r\nHost: runner\r\n\r\n", source="127.0.0.1")
+        assert_closed_at_once(self, extra, "같은 주소의 몫을 넘은 연결")
+
+    def test_other_address_is_served_while_one_address_is_full(self):
+        # 한 주소가 전체 상한만큼 열려 해도 자기 몫까지만 받는다 — 나머지는 다른 주소의 몫이다
+        self.fill("127.0.0.1", TOTAL_LIMIT)
+        started = time.monotonic()
+        self.assertEqual(self.health_from("127.0.0.2"), 200, "한 주소가 몫을 다 쓰자 다른 주소의 헬스가 막혔다")
+        self.assertLess(time.monotonic() - started, 1.0)
+        body = json.dumps({"purpose": "chat", "prompt": "hello"}).encode("utf-8")
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10, source_address=("127.0.0.2", 0))
+        try:
+            connection.request("POST", "/runs", body, {CALL_SECRET_HEADER: TEST_CALL_SECRET,
+                                                      "Content-Type": "application/json"})
+            response = connection.getresponse()
+            status, payload = response.status, response.read()
+        finally:
+            connection.close()
+        self.assertEqual(status, 200, f"한 주소가 몫을 다 쓰자 다른 주소의 호출이 막혔다: {payload[:200]!r}")
+
+    def test_total_limit_still_holds_across_addresses(self):
+        self.fill("127.0.0.1", PER_CLIENT_LIMIT)
+        self.fill("127.0.0.2", PER_CLIENT_LIMIT)
+        extra = self.open_connection(b"GET /health HTTP/1.1\r\nHost: runner\r\n\r\n", source="127.0.0.3")
+        assert_closed_at_once(self, extra, "전체 상한을 넘은 연결")
+
+    def test_share_comes_back_after_many_disconnecting_clients(self):
+        # 끊는 클라이언트 100번 — 바로 끊기 · 머리글 반쯤 보내고 끊기 · 요청을 다 보내고 응답 전에 끊기
+        for index in range(100):
+            connection = socket.create_connection(("127.0.0.1", self.port), timeout=5, source_address=("127.0.0.1", 0))
+            if index % 3 == 1:
+                connection.sendall(b"GET /health HTTP/1.1\r\n")
+            elif index % 3 == 2:
+                connection.sendall(b"GET /health HTTP/1.1\r\nHost: runner\r\n\r\n")
+            connection.close()
+        # 같은 주소가 몫의 하나만 남기고 채운 뒤에도 그 주소의 헬스가 답해야 한다 — 셈이 새면 막힌다
+        self.wait_until(lambda: self.health_from("127.0.0.1") == 200, 3,
+                        "끊긴 연결들 뒤 같은 주소의 헬스가 답하지 않는다(주소별 셈이 샜다)")
+        self.fill("127.0.0.1", PER_CLIENT_LIMIT - 1)
+        self.assertEqual(self.health_from("127.0.0.1"), 200, "끊긴 연결 100번 뒤 같은 주소의 몫이 돌아오지 않았다")
