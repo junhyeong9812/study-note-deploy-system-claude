@@ -5,6 +5,7 @@ services:
     build: .
     image: claude-runner:${IMAGE_TAG:-local}
     container_name: claude-runner
+    init: true   # 1번 프로세스가 init — 고아가 된 claude 의 자식을 거두고 정지 신호를 서버에 전한다
     # 값은 서버의 .env 에서 읽는다(git 에 없다). 컨테이너에는 아래 이름만 넘긴다.
     environment:
       CLAUDE_RUNNER_SECRET: ${CLAUDE_RUNNER_SECRET:-}

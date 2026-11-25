@@ -4,9 +4,12 @@
 """
 import json
 import os
+import select
+import selectors
 import signal
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 
 # 질문의 첫 글자('!' '/' '-' '#' '@')가 입력의 첫 글자가 되지 않게 한다 — 차단의 겹은 아니다(글로 뒤집힐 수 있다).
@@ -16,13 +19,14 @@ PROMPT_LEAD = "아래는 웹 사이트 방문자가 보낸 질문이다. 질문�
 TOKEN_ENVIRONMENT_NAME = "CLAUDE_CODE_OAUTH_TOKEN"
 # 실행 자리의 환경에서 claude 에게 물려줄 이름 — 이 밖의 이름(API 키 · 설정 경로 · 비밀값)은 차단을 풀거나 자격을 바꾼다
 INHERITED_ENVIRONMENT_NAMES = ("PATH", "HOME", "LANG", "LC_ALL")
-MAX_OUTPUT_BYTES = 1024 * 1024
+MAX_OUTPUT_BYTES = 1024 * 1024     # 꼭 이만큼은 받고, 넘는 순간 끊는다
+OUTPUT_CHUNK_BYTES = 65536
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
 
 @dataclass(frozen=True)
 class ClaudeResult:
-    result: str                 # 장부의 결과: succeeded · failed · timed_out
+    result: str                 # 장부의 결과: succeeded · failed · timed_out · claude_unavailable(띄우지 못함)
     error_code: str = None      # 실패일 때 응답의 오류 코드
     text: str = None
     truncated: bool = False
@@ -46,24 +50,68 @@ def claude_environment(oauth_token):
 
 
 def run_claude(claude_path, purpose, prompt, oauth_token):
-    """claude 를 부르고 결과를 돌려준다. 띄우기 자체의 실패(OSError 등)는 호출한 쪽으로 올린다."""
+    """claude 를 부르고 결과를 돌려준다. 띄우기의 그 밖의 실패(OSError 등)는 호출한 쪽으로 올린다."""
     standard_input = (PROMPT_LEAD + prompt).encode("utf-8")
     # 요청마다 새 빈 폴더 — 작업 폴더 안에 붙일 것이 없게. 지우기의 실패는 응답을 바꾸지 않는다.
     with tempfile.TemporaryDirectory(prefix="claude-runner-", ignore_cleanup_errors=True) as empty_directory:
-        # 새 세션 — 시간 초과 때 claude 가 띄운 자식까지 프로세스 그룹으로 끝낼 수 있게.
-        # 표준 오류는 버린다 — 토큰이 섞일 수 있고 응답 · 로그에 싣지 않는다.
-        with subprocess.Popen([claude_path, *claude_arguments(purpose)], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=empty_directory,
-                              env=claude_environment(oauth_token), start_new_session=True) as process:
-            try:
-                # 단순화: 출력을 메모리에 다 받은 뒤 크기를 본다 — 시간 상한 안에 claude 가 낼 수 있는 양을 믿는다.
-                output, _ = process.communicate(standard_input, timeout=purpose.timeout_seconds)
-            except subprocess.TimeoutExpired:
+        try:
+            # 새 세션 — 시간 초과 · 출력 초과 때 claude 가 띄운 자식까지 프로세스 그룹으로 끝낼 수 있게.
+            # 표준 오류는 버린다 — 토큰이 섞일 수 있고 응답 · 로그에 싣지 않는다.
+            process = subprocess.Popen([claude_path, *claude_arguments(purpose)], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=empty_directory,
+                                       env=claude_environment(oauth_token), start_new_session=True)
+        except (FileNotFoundError, PermissionError):
+            # 실행 파일이 없거나 실행할 수 없다 — 띄우지 못했으니 호출이 아니다
+            return ClaudeResult(result="claude_unavailable", error_code="claude_unavailable")
+        with process:
+            deadline = time.monotonic() + purpose.timeout_seconds
+            output, error_code = exchange(process, standard_input, deadline)
+            if error_code is not None:
                 end_process_group(process)
-                return ClaudeResult(result="timed_out", error_code="timeout")
+                return ClaudeResult(result="timed_out" if error_code == "timeout" else "failed", error_code=error_code)
     if process.returncode != 0:
         return ClaudeResult(result="failed", error_code="claude_failed")
     return read_output(output, purpose)
+
+
+def exchange(process, standard_input, deadline):
+    """표준 입력을 주면서 표준 출력을 조각으로 읽는다 — (출력, None) 또는 (None, "timeout" | "bad_output").
+
+    시간 상한과 크기 상한을 읽는 동안 본다: 출력을 다 받은 뒤 재지 않는다(서버의 메모리가 출력만큼 늘지 않게).
+    """
+    output = bytearray()
+    input_view = memoryview(standard_input)
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        os.set_blocking(process.stdin.fileno(), False)
+        selector.register(process.stdin, selectors.EVENT_WRITE)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, "timeout"
+            for key, _ in selector.select(remaining):
+                if key.fileobj is process.stdin:
+                    try:
+                        # PIPE_BUF 이하는 한 번에 써진다 — 비차단 쓰기가 막히지 않는다
+                        input_view = input_view[os.write(key.fd, input_view[:select.PIPE_BUF]):]
+                    except BrokenPipeError:
+                        input_view = input_view[:0]     # claude 가 표준 입력을 닫았다 — 남은 것은 버린다
+                    if not input_view:
+                        selector.unregister(process.stdin)
+                        process.stdin.close()
+                    continue
+                chunk = os.read(key.fd, OUTPUT_CHUNK_BYTES)
+                if not chunk:
+                    selector.unregister(process.stdout)
+                output += chunk
+                if len(output) > MAX_OUTPUT_BYTES:
+                    return None, "bad_output"
+    # 표준 출력이 닫혔다 — 남은 시간 안에 끝나기를 기다린다
+    try:
+        process.wait(max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    return bytes(output), None
 
 
 def end_process_group(process):
@@ -76,8 +124,6 @@ def end_process_group(process):
 
 
 def read_output(output, purpose):
-    if len(output) > MAX_OUTPUT_BYTES:
-        return ClaudeResult(result="failed", error_code="bad_output")
     try:
         output_text = output.decode("utf-8")
     except UnicodeDecodeError:

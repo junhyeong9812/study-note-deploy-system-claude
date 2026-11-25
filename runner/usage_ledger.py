@@ -1,6 +1,7 @@
 """사용량 장부(SQLite 파일) — 호출마다 한 줄 · 상한 · 켬/끔. 프롬프트 · 답 · 비밀값은 저장하지 않는다.
 
-하루는 서울 자정부터, 한 시간은 미끄러지는 60분. 세는 결과는 COUNTED_RESULTS 뿐이다.
+하루는 서울 자정부터, 한 시간은 미끄러지는 60분 — 둘 다 지금까지(미래 시각의 줄은 그 시각이 올 때까지 세지 않는다).
+세는 결과는 COUNTED_RESULTS 뿐이다.
 요청마다 연결을 새로 연다 — 파일이 바뀌거나 깨지면 다음 요청이 바로 그것을 본다.
 """
 import json
@@ -12,8 +13,8 @@ SEOUL = timezone(timedelta(hours=9))
 DEFAULT_PER_DAY = 30
 DEFAULT_PER_HOUR = 10
 TOTAL_SCOPE = "total"
-# running 도 센다 — 끝나기 전에 서버가 죽어도 그 호출은 구독 한도를 썼다
-COUNTED_RESULTS = ("running", "succeeded", "failed", "timed_out")
+# running 도 센다 — 끝나기 전에 서버가 죽어도 그 호출은 구독 한도를 썼다(다시 뜨면 interrupted 로 고쳐 그대로 센다)
+COUNTED_RESULTS = ("running", "succeeded", "failed", "timed_out", "interrupted")
 RECENT_ROWS = 50
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
@@ -68,13 +69,17 @@ class UsageLedger:
         return closing(sqlite3.connect(self.path, timeout=5))
 
     def prepare(self):
-        """표를 만들고 처음 상한을 넣는다 — 뜰 때 한 번만(요청마다 하면 바꾼 상한 위에 기본값을 다시 얹을 수 있다)."""
+        """표를 만들고 처음 상한을 넣는다 — 뜰 때 한 번만(요청마다 하면 바꾼 상한 위에 기본값을 다시 얹을 수 있다).
+
+        동시에 한 건이고 장부를 쓰는 자리는 하나라, 뜰 때 남은 running 줄은 앞서 죽은 서버의 것이다 — interrupted 로 고친다.
+        """
         with self.connect() as connection, connection:
             connection.executescript(SCHEMA)
             for scope in [TOTAL_SCOPE, *self.purpose_names]:
                 connection.execute("INSERT OR IGNORE INTO limits (scope, per_day, per_hour) VALUES (?, ?, ?)",
                                    (scope, DEFAULT_PER_DAY, DEFAULT_PER_HOUR))
             connection.execute("INSERT OR IGNORE INTO limit_settings (id, enabled) VALUES (1, 1)")
+            connection.execute("UPDATE calls SET result = 'interrupted' WHERE result = 'running'")
 
     # --- 읽기 ---
     def read_limits(self, connection):
@@ -92,19 +97,19 @@ class UsageLedger:
                 "purposes": {name: pairs[name] for name in self.purpose_names},
                 "changed_at": changed_at, "changed_by": changed_by}
 
-    def count(self, connection, comparison, since, purpose=None):
-        statement = (f"SELECT COUNT(*) FROM calls WHERE started_epoch {comparison} ? "
+    def count(self, connection, comparison, since, moment, purpose=None):
+        statement = (f"SELECT COUNT(*) FROM calls WHERE started_epoch {comparison} ? AND started_epoch <= ? "
                      f"AND result IN ({', '.join('?' * len(COUNTED_RESULTS))})")
-        parameters = [since.timestamp(), *COUNTED_RESULTS]
+        parameters = [since.timestamp(), moment.timestamp(), *COUNTED_RESULTS]
         if purpose is not None:
             statement += " AND purpose = ?"
             parameters.append(purpose)
         return connection.execute(statement, parameters).fetchone()[0]
 
     def counts(self, connection, moment, purpose=None):
-        # 하루는 자정 그 순간의 것을 넣고(>=), 한 시간은 꼭 60분 전의 것을 뺀다(>)
-        return {"today": self.count(connection, ">=", day_start(moment), purpose),
-                "last_hour": self.count(connection, ">", moment - timedelta(hours=1), purpose)}
+        # 하루는 자정 그 순간의 것을 넣고(>=), 한 시간은 꼭 60분 전의 것을 뺀다(>) — 위쪽은 둘 다 지금까지(<=)
+        return {"today": self.count(connection, ">=", day_start(moment), moment, purpose),
+                "last_hour": self.count(connection, ">", moment - timedelta(hours=1), moment, purpose)}
 
     def limits_view(self):
         try:
@@ -121,6 +126,24 @@ class UsageLedger:
                 return self.read_limits(connection)["enabled"]
         except (sqlite3.Error, LimitsUnavailable) as error:
             raise LedgerUnavailable() from error
+
+    def can_write(self):
+        """헬스용 — 장부에 실제로 써 보고 되돌린다(내용은 바뀌지 않는다).
+
+        BEGIN IMMEDIATE 만으로는 읽기 전용 표시가 된 파일에서도 성공할 수 있다(같은 연결이 앞서 읽었을 때) —
+        값이 같은 UPDATE 를 실제로 해 본다.
+        """
+        try:
+            with self.connect() as connection:
+                connection.isolation_level = None     # 트랜잭션을 여기서 직접 열고 닫는다
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    connection.execute("UPDATE limit_settings SET enabled = enabled WHERE id = 1")
+                finally:
+                    connection.execute("ROLLBACK")
+        except sqlite3.Error:
+            return False
+        return True
 
     def usage_view(self, moment):
         try:
@@ -175,6 +198,14 @@ class UsageLedger:
             with self.connect() as connection, connection:
                 connection.execute("UPDATE calls SET result = ?, duration_ms = ?, usage = ? WHERE id = ?",
                                    (result, duration_ms, None if usage is None else json.dumps(usage), call_id))
+        except sqlite3.Error as error:
+            raise LedgerUnavailable() from error
+
+    def forget_call(self, call_id):
+        """띄우지 못한 호출의 줄을 지운다 — 구독 한도를 쓰지 않았으니 세지 않는다."""
+        try:
+            with self.connect() as connection, connection:
+                connection.execute("DELETE FROM calls WHERE id = ?", (call_id,))
         except sqlite3.Error as error:
             raise LedgerUnavailable() from error
 

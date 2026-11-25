@@ -19,13 +19,14 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 | 메서드 · 경로 | 인증 머리글 | 성공 | 실패(코드) |
 |---|---|---|---|
-| `POST /runs` | `X-Claude-Runner-Secret` | 200 | 401 `unauthorized` · 411 `length_required` · 400/413 `bad_length` · 422 `invalid_body` · `unknown_field`(`detail`: 칸 이름) · `unknown_purpose` · `empty_prompt` · `prompt_too_long` · `unencodable_prompt` · `invalid_request_id` · 429 `busy` · `disabled` · `limit_reached` · 503 `token_missing` · `limits_unavailable` · `ledger_unavailable` · 502 `claude_failed` · `bad_output` · 504 `timeout` · 500 `internal` |
+| `POST /runs` | `X-Claude-Runner-Secret` | 200 | 401 `unauthorized` · 411 `length_required` · 400/413 `bad_length` · 422 `invalid_body` · `unknown_field`(`detail`: 칸 이름) · `unknown_purpose` · `empty_prompt` · `prompt_too_long` · `unencodable_prompt` · `invalid_request_id` · 429 `busy` · `disabled` · `limit_reached` · 503 `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable` · 502 `claude_failed` · `bad_output` · 504 `timeout` · 500 `internal` |
 | `GET /usage` | `X-Claude-Runner-Settings-Secret` | 200 | 401 · 503 `ledger_unavailable` |
 | `GET /limits` | `X-Claude-Runner-Settings-Secret` | 200 | 401 · 503 `limits_unavailable` |
 | `PUT /limits` | `X-Claude-Runner-Settings-Secret` | 200(바뀐 값) | 401 · 422 `invalid_body` · `unknown_field` · `invalid_limits` · `invalid_changed_by` · 503 `limits_unavailable` |
-| `GET /health` | 없음 | 200 | 503(`status` 가 `token_missing` · `ledger_unavailable`) — 봉투 없음 |
+| `GET /health` | 없음 | 200 | 503(`status` 가 `ledger_unavailable` · `claude_unavailable` · `token_missing`) — 봉투 없음 |
 
-그 밖의 경로 · 메서드는 404 `not_found`. 검사 순서: 경로 → 인증 → 본문의 길이 · 꼴 → 칸 → 토큰 → 동시 한 건 → 상한 → `claude`.
+그 밖의 경로 · 메서드는 404 `not_found`. 검사 순서: 경로 → 인증 → 본문의 길이 · 꼴 → 칸 → 토큰 → `claude` 실행 파일 → 동시 한 건 → 상한 → `claude`.
+아주 깊게 겹친 JSON 본문도 422 `invalid_body`(`POST /runs` · `PUT /limits`).
 
 ```jsonc
 // POST /runs — request_id 는 선택(영문자 · 숫자 · . _ - 1~64자, 없으면 실행 자리가 만든다)
@@ -49,8 +50,17 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
   "recent": [ { "started_at": "…", "request_id": "…", "purpose": "chat", "result": "succeeded", "duration_ms": 8123, "usage": { … } } ] }
 
 // GET /health
-{ "status": "ok", "ledger_readable": true, "token_configured": true, "running": false, "enabled": true }
+{ "status": "ok", "ledger_readable": true, "ledger_writable": true, "claude_available": true,
+  "token_configured": true, "running": false, "enabled": true }
 ```
+
+헬스의 `status` 는 이 차례로 정한다: `ledger_unavailable`(장부를 읽을 수 없거나 쓸 수 없다) → `claude_unavailable`(`claude` 실행 파일이 없거나 실행할 수 없다) → `token_missing` → `ok`. 쓰기는 값이 같은 `UPDATE` 를 실제로 해 본 뒤 되돌려 본다(장부의 내용은 바뀌지 않는다). 헬스는 `claude` 를 띄우지 않고, 도는 호출이나 느린 연결을 기다리지 않는다.
+
+### 연결
+
+- 요청 하나(머리글 + 본문)를 받는 **전체 기한 15초** — 조금씩 계속 보내는 연결도 기한이 지나면 응답 없이 닫는다. 다 받은 뒤의 `claude` 호출(용도의 시간 상한)은 이 기한에 들지 않는다.
+- 동시에 처리하는 **연결은 32개까지** — 넘는 연결은 읽지도 답하지도 않고 바로 닫는다. 둘 다 설정 `RunnerConfig` 의 `request_deadline_seconds` · `max_connections` 이고 환경 변수로는 바꾸지 않는다.
+- 응답을 받기 전에 클라이언트가 끊으면 표준 출력에 `요청ID:claude-runner:client_disconnected` 한 줄(요청 ID 를 모르면 `-`) — 표준 오류에 traceback 을 쓰지 않는다.
 
 ### 용도 표
 
@@ -59,7 +69,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 | `chat` | `sonnet` | 120초 | 60,000자 | 20,000자 | `json` |
 
 - 프롬프트가 상한을 넘으면 자르지 않고 422. 답이 상한을 넘으면 자르고 `truncated: true`.
-- `json`: `claude` 의 출력 `{"type": "result", "is_error": …, "result": "…", "usage": {…}}` 에서 `result` 가 답이고, `usage` 의 네 수(정수가 아니면 `null`, 칸이 없으면 `usage: null`)를 장부에 적는다. 깨졌거나 `result` 가 글이 아니면 502 `bad_output`, `is_error` 가 거짓이 아니면 502 `claude_failed` — 답을 꾸며 내지 않는다. 표준 출력이 1MiB 를 넘어도 `bad_output`.
+- `json`: `claude` 의 출력 `{"type": "result", "is_error": …, "result": "…", "usage": {…}}` 에서 `result` 가 답이고, `usage` 의 네 수(정수가 아니면 `null`, 칸이 없으면 `usage: null`)를 장부에 적는다. 깨졌거나 `result` 가 글이 아니면 502 `bad_output`, `is_error` 가 거짓이 아니면 502 `claude_failed` — 답을 꾸며 내지 않는다. 표준 출력은 읽는 동안 재서 1MiB 를 **넘는 순간** `claude` 의 프로세스 그룹을 끝내고 502 `bad_output`(꼭 1MiB 는 받는다 · 그 호출은 `failed` 로 센다).
 - `text`: 표준 출력 전체가 답이고 `usage` 는 `null`.
 - 용도를 더하는 것은 이 표(`runner/purposes.py`)와 상한(`PUT /limits` 의 `purposes` 에 그 이름)을 함께 바꾸는 일이다. 새 용도의 상한은 다음에 뜰 때 기본값으로 생긴다.
 
@@ -67,13 +77,16 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 - 장부: SQLite 파일 하나(`CLAUDE_RUNNER_LEDGER_PATH`, 컨테이너에서는 볼륨의 `/data/claude-runner.sqlite3`) — 표 `calls`(호출마다 한 줄) · `limits`(전체와 용도별의 하루 · 한 시간) · `limit_settings`(켬/끔 · 바꾼 시각 · 사람). 프롬프트 · 답 · 비밀값은 적지 않는다. 표와 처음 상한(전체 · 용도별 모두 하루 30 · 한 시간 10, 켬)은 뜰 때 한 번 만든다 — 이미 있으면 그대로 둔다.
 - 하루는 **서울 자정부터**, 한 시간은 **미끄러지는 60분**(꼭 60분 전의 것은 빠진다). 전체를 먼저, 그다음 용도의 몫을 본다(하루 → 한 시간 차례).
-- 세는 결과: `running` · `succeeded` · `failed` · `timed_out`(실패 · 시간 초과도 구독 한도를 쓴다). 목록에만 남고 세지 않는 결과: `limit_reached` · `disabled`. `busy` · `token_missing` · 인증 · 본문 거절은 장부에 남지 않는다.
+- 세는 결과: `running` · `succeeded` · `failed` · `timed_out` · `interrupted`(실패 · 시간 초과 · 끊긴 호출도 구독 한도를 쓴다). 목록에만 남고 세지 않는 결과: `limit_reached` · `disabled`. `busy` · `token_missing` · `claude_unavailable` · 인증 · 본문 거절은 장부에 남지 않는다.
+- 세는 창의 위쪽은 지금까지다 — 시계가 뒤로 가 미래 시각이 된 줄은 그 시각이 올 때까지 세지 않는다(`recent` 목록에는 보인다).
+- `claude` 실행 파일이 없거나 실행할 수 없으면(미리 보거나, 띄우다 `FileNotFoundError` · `PermissionError`) 503 `claude_unavailable` — 띄우지 못한 것은 호출이 아니라 세지 않는다. 그 밖의 띄우기 실패는 500 `internal` 이고 `failed` 로 센다.
 - 상한을 읽지 못하면 503 `limits_unavailable`, 장부에 적지 못하면 503 `ledger_unavailable` — 어느 쪽이든 `claude` 를 부르지 않는다. `claude` 를 부르기 **전에** `running` 줄을 적고 끝나면 결과로 고친다.
 - 상한 · 켬/끔은 어드민이 `PUT /limits` 로 바꾼다. 바꾼 값은 다시 떠도 남고, 다음 요청부터 바로 적용된다.
+- **다시 뜰 때**: 장부에 남은 `running` 줄(앞서 죽은 서버의 것)을 `interrupted` 로 고치고(그대로 센다), 임시 폴더 뿌리(`tempfile.gettempdir()`) 바로 아래의 `claude-runner-*` 폴더(죽은 호출의 작업 폴더)를 지운다.
 
 ### 로그
 
-호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `limits_unavailable` · `ledger_unavailable`. 부른 뒤 장부를 고치지 못하면 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다).
+호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 부른 뒤 장부를 고치지 못하면 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다).
 
 ## 환경 변수
 
@@ -84,6 +97,8 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 | `CLAUDE_CODE_OAUTH_TOKEN` | (빈 글자) | 구독 토큰. 비우면 헬스 503 · 호출 503 `token_missing` |
 | `CLAUDE_RUNNER_LEDGER_PATH` | `/data/claude-runner.sqlite3` | 장부 파일 |
 | `CLAUDE_RUNNER_CLAUDE_PATH` | `claude` | `claude` 실행 파일 |
+| `CLAUDE_RUNNER_HOST` | `0.0.0.0` | 서버가 듣는 주소(컨테이너 안) |
+| `CLAUDE_RUNNER_PORT` | `15200` | 서버가 듣는 포트 — `0` 이면 빈 포트(시작 로그 `-:claude-runner:startup listening port=<실제 포트>`) |
 | `BIND_ADDR` | — | compose 만 읽는다 — 포트 15200 을 열 LAN 주소 |
 
 ## 실행 · 배포
@@ -99,6 +114,8 @@ curl -s http://<BIND_ADDR>:15200/health   # {"status": "ok", …}
 - 헬스는 토큰이 없으면 503 이다 — **첫 배포 전에 토큰이 서버의 `.env` 에 있어야 한다**(ci-cd 의 배포는 헬스가 200 이어야 성공이다).
 - 배포는 ci-cd 가 한다(`.github/workflows/deploy.yml` — main 에 push 하면 접수): `docker build --target test` 로 테스트를 돌린 뒤 `IMAGE_TAG=<sha> docker compose up -d --no-build --no-deps claude-runner` → 헬스. 한 컨테이너라 교체하는 몇 초 동안은 답하지 않는다(무중단 배포 아님 — 장부가 파일 하나이고 동시에 한 건이라 두 자리로 띄우지 않는다).
 - 컨테이너는 root 가 아닌 사용자(`runner`, uid 10001)로 돈다. 장부는 이름 있는 볼륨 `claude-runner-data` 에 있다.
+- compose 의 `init: true` — 1번 프로세스가 init 이라 고아가 된 프로세스를 거두고 정지 신호를 서버에 전한다(`docker stop` 이 10초를 기다리지 않는다).
+- 서버는 뜰 때 자기를 **덤프 불가**로 둔다(`prctl(PR_SET_DUMPABLE, 0)`) — 같은 사용자로 도는 `claude` 가 `/proc/<서버>/environ` 에서 비밀값 · 토큰을 읽지 못한다(`claude` 는 자기 환경만 읽는다). 걸지 못하면(리눅스가 아님) 뜨되 시작 로그 `-:claude-runner:startup dumpable=unchanged` 한 줄.
 - `claude` 는 공식 npm 꾸러미 `@anthropic-ai/claude-code` 의 **고정한 판**(Dockerfile 의 `CLAUDE_CODE_VERSION`)을 설치한다.
 - 테스트: `python3 -m unittest`(가짜 `claude` 로 돈다 — 실제 `claude` 를 부르지 않는다).
 
@@ -120,6 +137,9 @@ curl -s http://<BIND_ADDR>:15200/health   # {"status": "ok", …}
 - 관리(조직) 정책 설정과 관리 플러그인의 훅은 `--safe-mode` · `--restricted` 로 꺼지지 않는다(도움말). 이 컨테이너에는 둘 다 없다.
 - 도구가 없는 모델은 파일 읽기 · 명령 실행을 요구하는 질문에 지어낸 내용을 답할 수 있다(옛 통로에서 관찰).
 - 옛 통로에서 가끔 `claude` 가 끝나지 않아 시간 초과가 났다(원인 미확인). 이 서비스는 그 경우 120초 뒤 504 를 주고 자리를 놓는다 — 그 호출도 센다.
-- 컨테이너를 멈추면(배포 포함) 도는 중인 호출은 끊긴다. 그 줄은 장부에 `running` 으로 남아 계속 센다.
+- 컨테이너를 멈추면(배포 포함) 도는 중인 호출은 끊긴다. 그 줄은 다시 뜰 때 `interrupted` 로 고쳐 계속 센다.
+- `claude` 는 서버와 같은 사용자로 돈다 — 덤프 불가로 서버의 환경은 막지만, 도구 차단이 풀리면 장부 파일은 쓸 수 있다(다른 사용자로 띄우는 것은 다음 후보).
+- 장부의 보관 정책이 없다 — 거절된 줄도 계속 쌓인다.
+- 헬스의 쓰기 확인은 되돌리는 트랜잭션이라 디스크가 찬 것은 실제 호출에서야 드러날 수 있다.
 - 사용량은 호출 한 번이 끝난 뒤의 수다 — 구독 자체의 남은 한도는 알 수 없다.
-- 장부 파일이 깨졌거나 쓸 수 없으면 서비스는 뜨지만 헬스가 503 `ledger_unavailable` 이고 모든 호출이 503 이다(닫힌 쪽). 파일을 고치거나 치운 뒤 다시 띄워야 한다(표는 뜰 때만 만든다).
+- 장부 파일이 깨졌거나 읽기 · 쓰기를 할 수 없으면 서비스는 뜨지만 헬스가 503 `ledger_unavailable` 이고 모든 호출이 503 이다(닫힌 쪽). 파일을 고치거나 치운 뒤 다시 띄워야 한다(표는 뜰 때만 만든다).

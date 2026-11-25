@@ -15,6 +15,9 @@ class RunnerConfig:
     oauth_token: str = field(repr=False)
     ledger_path: str
     purposes: dict = field(default_factory=lambda: dict(PURPOSES))
+    # 느린 연결이 스레드를 붙잡지 못하게 — 요청 하나(머리글 + 본문)를 받는 전체 기한 · 동시에 처리하는 연결 수
+    request_deadline_seconds: float = 15
+    max_connections: int = 32
 
     @classmethod
     def from_environment(cls, environment):

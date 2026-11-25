@@ -3,10 +3,16 @@
 봉투는 이웃 서비스와 같다: 성공 {"success": true, "data": …}, 실패 {"success": false, "error": {"code": …}}.
 헬스만 봉투 없이 답한다(docker healthcheck · 배포의 헬스 판정).
 """
+import glob
 import hmac
 import json
+import os
 import re
+import shutil
+import socket
 import sqlite3
+import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -27,7 +33,8 @@ LIMITS_FIELDS = {"enabled", "total", "purposes", "changed_by"}
 LIMIT_PAIR_KEYS = {"per_day", "per_hour"}
 MAX_LIMIT = 1000
 MAX_CHANGED_BY_CHARACTERS = 200
-FAILURE_STATUS = {"claude_failed": 502, "bad_output": 502, "timeout": 504, "internal": 500}
+FAILURE_STATUS = {"claude_failed": 502, "bad_output": 502, "timeout": 504, "internal": 500,
+                  "claude_unavailable": 503}
 
 
 class Rejection(Exception):
@@ -35,6 +42,10 @@ class Rejection(Exception):
         super().__init__(code)
         self.status = status
         self.error = {"code": code, **details}
+
+
+class ConnectionCut(Exception):
+    """요청을 다 받기 전에 기한이 지나 연결을 닫았다 — 응답을 쓰지 않는다."""
 
 
 def failure(code, **details):
@@ -51,6 +62,11 @@ def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note
     if note:
         fields.append(note)
     print(f"{request_id}:{SERVER_NAME}:run {' '.join(fields)}", flush=True)
+
+
+def claude_available(claude_path):
+    # 실행 파일이 있고 실행할 수 있는가 — 띄우지 않고 본다(이름만 주면 PATH 에서 찾는다)
+    return shutil.which(claude_path) is not None
 
 
 def limit_pair(value):
@@ -85,30 +101,75 @@ def read_limits_document(document, purpose_names):
 
 
 class RunnerHandler(BaseHTTPRequestHandler):
-    timeout = 30   # 본문을 덜 보내고 멈춘 연결이 스레드를 붙잡지 않게
+    timeout = 30   # 읽기 · 쓰기 한 번의 상한 — 응답을 읽지 않는 클라이언트가 스레드를 붙잡지 않게
+
+    def setup(self):
+        super().setup()
+        self.request_id = "-"
+        # 요청 하나(머리글 + 본문)를 받는 전체 기한 — 조금씩 계속 보내는 연결도 기한이 지나면 닫는다
+        self.reading_lock = threading.Lock()
+        self.reading_state = "reading"      # reading → received(다 받음) | cut(기한이 먼저 닫음)
+        self.reading_timer = threading.Timer(self.server.config.request_deadline_seconds, self.cut_slow_connection)
+        self.reading_timer.daemon = True
+        self.reading_timer.start()
+
+    def finish(self):
+        self.reading_timer.cancel()
+        super().finish()
+
+    def cut_slow_connection(self):
+        with self.reading_lock:
+            if self.reading_state != "reading":
+                return
+            self.reading_state = "cut"
+        try:
+            # 읽고 있는 스레드를 깨운다 — 소켓을 닫는 것은 그 스레드의 몫으로 둔다
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def finish_reading(self):
+        """요청을 다 받았다 — 기한을 거둔다. 기한이 먼저 연결을 닫았으면 ConnectionCut."""
+        with self.reading_lock:
+            self.reading_timer.cancel()
+            if self.reading_state == "cut":
+                raise ConnectionCut()
+            self.reading_state = "received"
 
     def handle_request(self):
         route = ROUTES.get((self.command, self.path))
         try:
-            if route is None:
-                raise Rejection(404, "not_found")
-            status, document = route(self)
-        except Rejection as rejection:
-            status, document = rejection.status, {"success": False, "error": rejection.error}
-        except Exception:
-            # 예외 글에는 환경 · 경로가 섞일 수 있다 — 고정된 코드만 낸다
-            status, document = 500, failure("internal")
+            try:
+                if route is None:
+                    raise Rejection(404, "not_found")
+                status, document = route(self)
+            except Rejection as rejection:
+                status, document = rejection.status, {"success": False, "error": rejection.error}
+            except ConnectionCut:
+                raise
+            except Exception:
+                # 예외 글에는 환경 · 경로가 섞일 수 있다 — 고정된 코드만 낸다
+                status, document = 500, failure("internal")
+            self.finish_reading()
+        except ConnectionCut:
+            self.close_connection = True
+            return
         self.send_json(status, document)
 
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = handle_request
 
     def send_json(self, status, document):
         data = json.dumps(document, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            # 응답을 받기 전에 클라이언트가 끊었다 — traceback 대신 한 줄
+            self.close_connection = True
+            print(f"{self.request_id}:{SERVER_NAME}:client_disconnected", flush=True)
 
     def log_message(self, *arguments):
         pass
@@ -137,9 +198,11 @@ class RunnerHandler(BaseHTTPRequestHandler):
         length = int(length_text)
         if not 1 <= length <= MAX_BODY_BYTES:
             raise Rejection(413, "bad_length")
+        body = self.rfile.read(length)
+        self.finish_reading()
         try:
-            document = json.loads(self.rfile.read(length))
-        except ValueError:
+            document = json.loads(body)
+        except (ValueError, RecursionError):     # 아주 깊게 겹친 본문은 RecursionError
             raise Rejection(422, "invalid_body") from None
         if not isinstance(document, dict):
             raise Rejection(422, "invalid_body")
@@ -175,9 +238,13 @@ class RunnerHandler(BaseHTTPRequestHandler):
                 raise Rejection(422, "invalid_request_id")
         else:
             request_id = uuid.uuid4().hex
+        self.request_id = request_id
         if not config.oauth_token:
             log_run(request_id, purpose.name, "token_missing")
             raise Rejection(503, "token_missing")
+        if not claude_available(config.claude_path):
+            log_run(request_id, purpose.name, "claude_unavailable")
+            raise Rejection(503, "claude_unavailable")
         # 기다리지 않는다 — 채팅은 사람이 기다리는 화면이다
         if not self.server.run_lock.acquire(blocking=False):
             log_run(request_id, purpose.name, "busy")
@@ -209,7 +276,10 @@ class RunnerHandler(BaseHTTPRequestHandler):
         duration_ms = int((time.monotonic() - started) * 1000)
         note = None
         try:
-            ledger.finish_call(call_id, result.result, duration_ms, result.usage)
+            if result.result == "claude_unavailable":
+                ledger.forget_call(call_id)     # 띄우지 못했다 — 구독 한도를 쓰지 않았으니 줄을 남기지 않는다
+            else:
+                ledger.finish_call(call_id, result.result, duration_ms, result.usage)
         except LedgerUnavailable:
             # 이미 부른 뒤다 — 답은 그대로 주고, 장부에 "running" 으로 남은 줄을 로그로 드러낸다
             note = "ledger=unfinished"
@@ -247,20 +317,26 @@ class RunnerHandler(BaseHTTPRequestHandler):
 
     # --- GET /health ---
     def get_health(self):
+        ledger, config = self.server.ledger, self.server.config
         try:
-            enabled, ledger_readable = self.server.ledger.read_enabled(), True
+            enabled, ledger_readable = ledger.read_enabled(), True
         except LedgerUnavailable:
             enabled, ledger_readable = None, False
+        ledger_writable = ledger_readable and ledger.can_write()
+        available = claude_available(config.claude_path)
         # 토큰은 있다/없다만 — 길이 · 앞 글자도 내지 않는다
-        token_configured = bool(self.server.config.oauth_token)
-        if not ledger_readable:
+        token_configured = bool(config.oauth_token)
+        if not (ledger_readable and ledger_writable):
             status = "ledger_unavailable"
+        elif not available:
+            status = "claude_unavailable"
         elif not token_configured:
             status = "token_missing"
         else:
             status = "ok"
         return (200 if status == "ok" else 503), {
-            "status": status, "ledger_readable": ledger_readable, "token_configured": token_configured,
+            "status": status, "ledger_readable": ledger_readable, "ledger_writable": ledger_writable,
+            "claude_available": available, "token_configured": token_configured,
             "running": self.server.run_lock.locked(), "enabled": enabled}
 
 
@@ -277,6 +353,40 @@ def utc_now():
     return datetime.now(timezone.utc)
 
 
+class RunnerServer(ThreadingHTTPServer):
+    """연결마다 스레드 하나 — 동시에 처리하는 연결 수에 상한을 둔다(넘는 연결은 읽지도 답하지도 않고 닫는다)."""
+
+    def process_request(self, request, client_address):
+        if not self.connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
+
+    def handle_error(self, request, client_address):
+        # 기본은 표준 오류에 traceback 을 쓴다 — 예외 글에 경로 · 환경이 섞일 수 있어 종류만 한 줄로 남긴다
+        error = sys.exc_info()[1]
+        if isinstance(error, OSError):
+            print(f"-:{SERVER_NAME}:client_disconnected", flush=True)
+        else:
+            print(f"-:{SERVER_NAME}:handler_error type={type(error).__name__}", flush=True)
+
+
+def remove_leftover_directories():
+    # 앞서 죽은 서버의 호출이 남긴 작업 폴더 — 임시 폴더 뿌리 바로 아래의 claude-runner-* 만 본다
+    for path in glob.glob(os.path.join(tempfile.gettempdir(), "claude-runner-*")):
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def create_server(address, config, clock=None):
     ledger = UsageLedger(config.ledger_path, config.purposes)
     try:
@@ -284,7 +394,9 @@ def create_server(address, config, clock=None):
     except sqlite3.Error:
         # 뜨기는 뜬다 — 죽어서 재시작을 되풀이하는 대신, 헬스가 503 이고 모든 호출을 503 으로 닫는다
         print(f"-:{SERVER_NAME}:startup ledger=unavailable", flush=True)
-    server = ThreadingHTTPServer(address, RunnerHandler)
+    remove_leftover_directories()
+    server = RunnerServer(address, RunnerHandler)
+    server.connection_slots = threading.BoundedSemaphore(config.max_connections)
     server.config = config
     server.ledger = ledger
     server.clock = clock or utc_now

@@ -11,8 +11,8 @@ COPY runner ./runner
 # 테스트 — 배포 전에 ci-cd agent 가 `docker build --target test` 로 실행한다 (실패하면 배포 안 함). 실제 claude 대신 가짜를 쓴다.
 FROM base AS test
 COPY tests ./tests
-# 저장소의 틀을 보는 테스트(RepositoryLayoutTest)가 이 두 파일을 읽는다
-COPY Dockerfile .env.example ./
+# 저장소의 틀을 보는 테스트(RepositoryLayoutTest)가 이 세 파일을 읽는다
+COPY Dockerfile .env.example docker-compose.yml ./
 RUN python -m unittest
 
 FROM base
