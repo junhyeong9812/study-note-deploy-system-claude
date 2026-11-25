@@ -1,8 +1,10 @@
-"""python -m runner — 환경 변수로 설정을 만들고 CLAUDE_RUNNER_HOST:CLAUDE_RUNNER_PORT(기본 0.0.0.0:15200)에 띄운다."""
+"""python -m runner — 환경 변수로 설정을 만들고, 일반 사용자로 내려간 뒤 CLAUDE_RUNNER_HOST:CLAUDE_RUNNER_PORT
+(기본 0.0.0.0:15200)에 띄운다."""
 import ctypes
 import os
 
 from runner.config import RunnerConfig
+from runner.privileges import drop_privileges, home_directory, own_ledger_directory
 from runner.server import SERVER_NAME, create_server
 
 DEFAULT_HOST = "0.0.0.0"
@@ -21,12 +23,24 @@ def make_undumpable():
 
 
 def main():
-    # 서버를 만들기 전에 — 되도록 일찍 건다. 테스트가 프로세스 안에서 쓰는 create_server 에는 두지 않는다.
+    # 차례: 설정 → 장부 폴더의 소유 → 내려가기 → 덤프 불가 → 서버(포트). root 로 남은 채 요청을 받지 않는다 —
+    # 내려가지 못하면 예외로 끝난다(포트를 열지 않는다). 테스트가 프로세스 안에서 쓰는 create_server 에는 두지 않는다.
+    config = RunnerConfig.from_environment(os.environ)
+    started_as_root = os.geteuid() == 0
+    try:
+        own_ledger_directory(config.ledger_path, config.run_as_user_id, config.run_as_group_id)
+    except OSError:
+        # 뜨기는 뜬다 — 장부를 쓸 수 없으면 헬스가 503 이고 모든 호출을 503 으로 닫는다
+        print(f"-:{SERVER_NAME}:startup ledger_owner=unchanged", flush=True)
+    drop_privileges(config.run_as_user_id, config.run_as_group_id)
+    if started_as_root:
+        # 이미지에 USER 가 없어 HOME 이 /root 로 남는다 — claude 가 넘겨받을 HOME 을 내려간 사용자의 것으로
+        os.environ["HOME"] = home_directory(config.run_as_user_id)
     if not make_undumpable():
         print(f"-:{SERVER_NAME}:startup dumpable=unchanged", flush=True)
     host = os.environ.get("CLAUDE_RUNNER_HOST") or DEFAULT_HOST
     port = int(os.environ.get("CLAUDE_RUNNER_PORT") or DEFAULT_PORT)
-    server = create_server((host, port), RunnerConfig.from_environment(os.environ))
+    server = create_server((host, port), config)
     # 포트 0 이면 운영 체제가 고른 빈 포트 — 실제로 연 포트를 적는다
     print(f"-:{SERVER_NAME}:startup listening port={server.server_address[1]}", flush=True)
     server.serve_forever()

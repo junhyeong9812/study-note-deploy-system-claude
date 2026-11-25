@@ -5,6 +5,8 @@ ARG CLAUDE_CODE_VERSION=2.1.331
 RUN npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
 
 FROM python:3.12-slim AS base
+# 서버가 내려갈 사용자(uid 10001 — 설정 CLAUDE_RUNNER_USER_ID · CLAUDE_RUNNER_GROUP_ID 의 기본값)와 그 홈
+RUN useradd --create-home --uid 10001 runner
 WORKDIR /app
 COPY runner ./runner
 
@@ -13,12 +15,15 @@ FROM base AS test
 COPY tests ./tests
 # 저장소의 틀을 보는 테스트(RepositoryLayoutTest)가 이 세 파일을 읽는다
 COPY Dockerfile .env.example docker-compose.yml ./
+# 일반 사용자로 돈다 — root 로 돌면 "덤프 불가면 환경 파일의 소유자가 root" 같은 테스트가 늘 통과한다
+USER runner
 RUN python -m unittest
 
 FROM base
 COPY --from=claude-install /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/bin/claude
-# 장부 폴더 /data 는 이 사용자의 것 — 이름 있는 볼륨은 처음 붙을 때 이 소유를 물려받는다
-RUN useradd --create-home --uid 10001 runner && mkdir /data && chown runner:runner /data
-USER runner
+# 장부 폴더 /data 는 runner 의 것 — 이름 있는 볼륨은 처음 붙을 때 이 소유를 물려받는다(아니어도 서버가 뜰 때 맞춘다)
+RUN mkdir /data && chown runner:runner /data
+# USER 를 두지 않는다 — 컨테이너와 1번 프로세스(init)는 root 다. init 이 runner 로 돌면 같은 사용자의 claude 가
+# /proc/1/environ 에서 비밀값 · 토큰을 읽는다. 서버(python -m runner)는 포트를 열기 전에 스스로 runner 로 내려간다.
 EXPOSE 15200
 CMD ["python", "-m", "runner"]

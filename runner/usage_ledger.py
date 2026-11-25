@@ -201,14 +201,6 @@ class UsageLedger:
         except sqlite3.Error as error:
             raise LedgerUnavailable() from error
 
-    def forget_call(self, call_id):
-        """띄우지 못한 호출의 줄을 지운다 — 구독 한도를 쓰지 않았으니 세지 않는다."""
-        try:
-            with self.connect() as connection, connection:
-                connection.execute("DELETE FROM calls WHERE id = ?", (call_id,))
-        except sqlite3.Error as error:
-            raise LedgerUnavailable() from error
-
     def replace_limits(self, enabled, total, purposes, changed_by, moment):
         try:
             with self.connect() as connection, connection:

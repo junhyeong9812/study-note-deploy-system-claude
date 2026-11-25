@@ -26,7 +26,7 @@ USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "c
 
 @dataclass(frozen=True)
 class ClaudeResult:
-    result: str                 # 장부의 결과: succeeded · failed · timed_out · claude_unavailable(띄우지 못함)
+    result: str                 # 장부의 결과: succeeded · failed · timed_out
     error_code: str = None      # 실패일 때 응답의 오류 코드
     text: str = None
     truncated: bool = False
@@ -50,24 +50,26 @@ def claude_environment(oauth_token):
 
 
 def run_claude(claude_path, purpose, prompt, oauth_token):
-    """claude 를 부르고 결과를 돌려준다. 띄우기의 그 밖의 실패(OSError 등)는 호출한 쪽으로 올린다."""
+    """claude 를 부르고 결과를 돌려준다. 띄우기의 실패(OSError 등)는 호출한 쪽으로 올린다.
+
+    claude_path 는 뜰 때 정한 절대 경로다 — 실행할 수 있는지는 부르기 전에 서버가 본다(claude_unavailable).
+    """
     standard_input = (PROMPT_LEAD + prompt).encode("utf-8")
     # 요청마다 새 빈 폴더 — 작업 폴더 안에 붙일 것이 없게. 지우기의 실패는 응답을 바꾸지 않는다.
     with tempfile.TemporaryDirectory(prefix="claude-runner-", ignore_cleanup_errors=True) as empty_directory:
-        try:
-            # 새 세션 — 시간 초과 · 출력 초과 때 claude 가 띄운 자식까지 프로세스 그룹으로 끝낼 수 있게.
-            # 표준 오류는 버린다 — 토큰이 섞일 수 있고 응답 · 로그에 싣지 않는다.
-            process = subprocess.Popen([claude_path, *claude_arguments(purpose)], stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=empty_directory,
-                                       env=claude_environment(oauth_token), start_new_session=True)
-        except (FileNotFoundError, PermissionError):
-            # 실행 파일이 없거나 실행할 수 없다 — 띄우지 못했으니 호출이 아니다
-            return ClaudeResult(result="claude_unavailable", error_code="claude_unavailable")
-        with process:
-            deadline = time.monotonic() + purpose.timeout_seconds
-            output, error_code = exchange(process, standard_input, deadline)
+        # 새 세션 — 시간 초과 · 출력 초과 때 claude 가 띄운 자식까지 프로세스 그룹으로 끝낼 수 있게.
+        # 표준 오류는 버린다 — 토큰이 섞일 수 있고 응답 · 로그에 싣지 않는다.
+        with subprocess.Popen([claude_path, *claude_arguments(purpose)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=empty_directory,
+                              env=claude_environment(oauth_token), start_new_session=True) as process:
+            output, error_code = None, "unexpected"
+            try:
+                output, error_code = exchange(process, standard_input, time.monotonic() + purpose.timeout_seconds)
+            finally:
+                # 주고받다 예기치 않은 예외가 나도 끝낸다 — 기다리느라 실행 자리를 놓지 못하는 일이 없게
+                if error_code is not None:
+                    end_process_group(process)
             if error_code is not None:
-                end_process_group(process)
                 return ClaudeResult(result="timed_out" if error_code == "timeout" else "failed", error_code=error_code)
     if process.returncode != 0:
         return ClaudeResult(result="failed", error_code="claude_failed")
