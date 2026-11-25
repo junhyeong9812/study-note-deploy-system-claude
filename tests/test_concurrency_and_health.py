@@ -1,4 +1,8 @@
-"""동시에 한 건(둘째는 기다리지 않고 429 busy) · 헬스(인증 없이 · claude 를 부르지 않고 · 토큰은 있다/없다만)."""
+"""동시에 한 건(둘째는 기다리지 않고 429 busy) · 헬스(인증 없이 · claude 를 부르지 않고 · 토큰은 있다/없다만).
+
+헬스는 장부를 읽기만 하지 않고 쓸 수 있는지까지 본다(쓰기를 시험하고 되돌린다 — 호출의 줄은 남기지 않는다).
+상태의 차례: ledger_unavailable → claude_unavailable → token_missing → ok.
+"""
 import json
 import os
 import sqlite3
@@ -6,7 +10,16 @@ import threading
 
 from tests.runner_test_case import TEST_TOKEN, RunnerTestCase
 
-HEALTH_KEYS = {"status", "ledger_readable", "token_configured", "running", "enabled"}
+HEALTH_KEYS = {"status", "ledger_readable", "ledger_writable", "claude_available", "token_configured",
+               "running", "enabled"}
+# SQLite 파일 머리의 "쓰기 판" 바이트(오프셋 18) — 2 보다 크면 SQLite 는 그 파일을 읽기만 한다(소유자 · root 무관)
+SQLITE_WRITE_VERSION_OFFSET = 18
+
+
+def make_ledger_read_only(ledger_path):
+    with open(ledger_path, "r+b") as ledger_file:
+        ledger_file.seek(SQLITE_WRITE_VERSION_OFFSET)
+        ledger_file.write(bytes([3]))
 
 
 class BlockedRunMixin:
@@ -73,7 +86,8 @@ class HealthTest(BlockedRunMixin, RunnerTestCase):
         status, payload = self.health()
         self.assertEqual(status, 200, payload)
         self.assertEqual(set(payload), HEALTH_KEYS, "헬스의 칸이 정한 것과 다르다(토큰의 길이 등을 내면 안 된다)")
-        self.assertEqual(payload, {"status": "ok", "ledger_readable": True, "token_configured": True,
+        self.assertEqual(payload, {"status": "ok", "ledger_readable": True, "ledger_writable": True,
+                                   "claude_available": True, "token_configured": True,
                                    "running": False, "enabled": True})
         self.assertEqual(self.started_count(), 0, "헬스가 claude 를 불렀다")
 
@@ -111,13 +125,43 @@ class HealthTest(BlockedRunMixin, RunnerTestCase):
         self.assertEqual(status, 503)
         self.assertEqual(payload["status"], "ledger_unavailable")
         self.assertIs(payload["ledger_readable"], False)
+        self.assertIs(payload["ledger_writable"], False, "읽지도 못하는 장부를 쓸 수 있다고 답했다")
         self.assertIsNone(payload["enabled"], "장부를 읽지 못했는데 켬/끔을 안다고 답했다")
 
+    def test_readable_but_unwritable_ledger_is_503_in_health(self):
+        make_ledger_read_only(self.ledger_path)
+        status, payload = self.health()
+        self.assertEqual(status, 503, f"쓸 수 없는 장부인데 헬스가 503 이 아니다: {payload}")
+        self.assertEqual(payload["status"], "ledger_unavailable")
+        self.assertIs(payload["ledger_readable"], True)
+        self.assertIs(payload["ledger_writable"], False)
+        self.assertIs(payload["enabled"], True, "읽을 수 있는 장부의 켬/끔을 답하지 않았다")
+
+    def test_unwritable_ledger_closes_runs_without_claude(self):
+        make_ledger_read_only(self.ledger_path)
+        self.assert_error(self.run_claude(), 503, "ledger_unavailable")
+        self.assertEqual(self.started_count(), 0, "장부에 쓸 수 없는데 claude 를 띄웠다")
+
+    def test_ledger_status_comes_before_claude_and_token(self):
+        self.restart_server(claude_path=self.fake_claude_path + "-missing", oauth_token="")
+        make_ledger_read_only(self.ledger_path)
+        self.assertEqual(self.health()[1]["status"], "ledger_unavailable")
+
+    def test_claude_status_comes_before_token(self):
+        self.restart_server(claude_path=self.fake_claude_path + "-missing", oauth_token="")
+        status, payload = self.health()
+        self.assertEqual(status, 503)
+        self.assertEqual(payload["status"], "claude_unavailable")
+        self.assertIs(payload["token_configured"], False)
+
     def test_health_does_not_write_to_ledger(self):
+        # 쓰기를 시험해도 남기지 않는다 — 호출의 줄도, 상한 · 켬/끔의 값도 그대로다
         before = self.usage()["recent"]
+        limits_before = self.settings_request("GET", "/limits")[1]
         for _ in range(3):
-            self.health()
+            self.assertEqual(self.health()[0], 200)
         self.assertEqual(self.usage()["recent"], before)
+        self.assertEqual(self.settings_request("GET", "/limits")[1], limits_before)
         connection = sqlite3.connect(self.ledger_path)
         try:
             count = connection.execute("SELECT COUNT(*) FROM calls").fetchone()[0]

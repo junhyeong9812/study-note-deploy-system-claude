@@ -59,6 +59,12 @@ class RunnerConfigTest(unittest.TestCase):
         self.assertEqual(config.ledger_path, "/data/claude-runner.sqlite3")
         self.assertEqual(config.claude_path, "claude")
 
+    def test_connection_limits_default_to_fifteen_seconds_and_thirty_two_connections(self):
+        # 요청 하나(머리글 + 본문)를 받는 전체 기한과 동시에 처리하는 연결 수의 상한 — 테스트는 설정으로 줄인다
+        config = RunnerConfig.from_environment({})
+        self.assertEqual(config.request_deadline_seconds, 15)
+        self.assertEqual(config.max_connections, 32)
+
     def test_from_environment_does_not_read_process_environment(self):
         os.environ["CLAUDE_RUNNER_SECRET"] = "from-process"
         self.addCleanup(os.environ.pop, "CLAUDE_RUNNER_SECRET", None)
@@ -94,3 +100,13 @@ class RepositoryLayoutTest(unittest.TestCase):
             match = re.search(rf"(?m)^{name}=(.*)$", example)
             self.assertIsNotNone(match, f".env.example 에 {name} 가 없다")
             self.assertEqual(match.group(1).split("#")[0].strip(), "", f".env.example 의 {name} 에 값이 있다")
+
+    def test_compose_runs_the_service_with_init(self):
+        # 컨테이너의 1번 프로세스가 init 이어야 고아가 된 프로세스를 거두고 정지 신호를 전한다
+        compose = self.read("docker-compose.yml")
+        service_block = re.split(r"(?m)^  claude-runner:\s*$", compose, maxsplit=1)
+        self.assertEqual(len(service_block), 2, "docker-compose.yml 에 claude-runner 서비스가 없다")
+        service_block = re.split(r"(?m)^\S", service_block[1], maxsplit=1)[0]
+        match = re.search(r"(?m)^    init:\s*(\S+)\s*(#.*)?$", service_block)
+        self.assertIsNotNone(match, "claude-runner 서비스에 init 이 없다")
+        self.assertEqual(match.group(1), "true", f"claude-runner 서비스의 init 이 true 가 아니다: {match.group(1)}")

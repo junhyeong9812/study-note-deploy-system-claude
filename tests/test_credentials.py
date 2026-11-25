@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from unittest import mock
 
 from tests.runner_test_case import (
@@ -136,3 +137,46 @@ class TokenLeakTest(RunnerTestCase):
         # 설정 객체가 예외 · 로그에 찍혀도 값이 드러나지 않는다
         text = repr(self.config) + str(self.config)
         self.assert_no_sensitive_text("설정 객체의 글", text)
+
+
+class RunnerEnvironmentIsNotReadableTest(RunnerTestCase):
+    """실행 자리는 뜰 때 자기를 덤프 불가로 둔다 — 같은 사용자로 도는 claude 가 /proc/<실행 자리>/environ 에서
+    호출용 · 설정용 비밀값과 토큰을 읽지 못한다(도구 차단이 풀렸을 때의 심층 방어).
+
+    테스트 프로세스 자신은 덤프 가능한 채로 두려고 실행 자리를 `python -m runner` 별도 프로세스로 띄운다.
+    """
+
+    def setUp(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("리눅스가 아니다 — /proc/<pid>/environ 과 prctl(PR_SET_DUMPABLE) 이 없어 "
+                          "claude 가 실행 자리의 환경을 읽지 못하는지 보지 못했다(이 서비스는 리눅스 컨테이너에서만 돈다)")
+        super().setUp()
+        self.server_process = self.use_runner_process()
+
+    def read_attempt(self):
+        with open(self.parent_environment_path, encoding="utf-8") as attempt_file:
+            return json.load(attempt_file)
+
+    def test_claude_cannot_read_runner_environment(self):
+        self.set_mode("read_parent_environment")
+        status, payload = self.run_claude(request_id="read-parent-1")
+        self.assertEqual(status, 200, f"가짜 claude 가 평소대로 돌지 못했다: {payload}")
+        attempt = self.read_attempt()
+        self.assertEqual(attempt["parent_pid"], self.server_process.pid,
+                         "가짜 claude 의 부모가 실행 자리가 아니다(무엇을 읽어 봤는지 모른다)")
+        self.assertEqual(attempt["parent_outcome"], "permission_denied",
+                         f"claude 가 실행 자리의 /proc/<pid>/environ 을 읽었다(덤프 불가가 아니다): {attempt}")
+        self.assertIsNot(attempt["parent_has_secret"], True, "claude 가 실행 자리의 비밀값 · 토큰을 읽었다")
+
+    def test_claude_can_still_read_its_own_environment(self):
+        self.set_mode("read_parent_environment")
+        status, payload = self.run_claude(request_id="read-self-1")
+        self.assertEqual(status, 200, payload)
+        attempt = self.read_attempt()
+        self.assertEqual(attempt["self_outcome"], "read", f"claude 가 자기 환경을 읽지 못한다: {attempt}")
+        self.assertIs(attempt["self_has_token_name"], True, "claude 의 환경에 토큰 이름이 없다")
+
+    def test_runner_process_environment_file_is_owned_by_root(self):
+        # 덤프 불가인 프로세스의 /proc/<pid>/ 파일은 root 의 것으로 보인다 — 바깥에서 본 덤프 불가의 표시
+        owner = os.stat(f"/proc/{self.server_process.pid}/environ").st_uid
+        self.assertEqual(owner, 0, f"실행 자리의 /proc/<pid>/environ 소유자가 root 가 아니다(uid {owner}) — 덤프 가능하다")

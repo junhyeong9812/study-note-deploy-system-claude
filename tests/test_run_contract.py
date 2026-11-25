@@ -5,9 +5,13 @@
 """
 import json
 import re
+import socket
+import struct
+import threading
 
 from tests.runner_test_case import (
-    CALL_SECRET_HEADER, FAKE_ANSWER, FAKE_USAGE, TEST_CALL_SECRET, RunnerTestCase,
+    CALL_SECRET_HEADER, FAKE_ANSWER, FAKE_USAGE, SETTINGS_SECRET_HEADER, TEST_CALL_SECRET, TEST_SETTINGS_SECRET,
+    RunnerTestCase,
 )
 
 MAX_BODY_BYTES = 524_288
@@ -96,6 +100,19 @@ class RequestValidationTest(RunnerTestCase):
             CALL_SECRET_HEADER: TEST_CALL_SECRET, "Content-Length": str(MAX_BODY_BYTES + 1)})
         self.assert_rejected_before_claude((status, json.loads(data)), 413, "bad_length")
 
+    def test_deeply_nested_json_is_422_not_500(self):
+        for name, body in (("열린 채", b"[" * 100_000), ("닫힌", b"[" * 100_000 + b"]" * 100_000)):
+            with self.subTest(body=name):
+                self.assert_rejected_before_claude(self.send(body), 422, "invalid_body")
+        status, payload = self.run_claude()
+        self.assertEqual(status, 200, f"깊은 JSON 뒤 다음 요청을 받지 못한다: {payload}")
+
+    def test_deeply_nested_limits_body_is_422(self):
+        body = b'{"enabled": ' + b"[" * 100_000
+        status, data = self.raw_request("PUT", "/limits", body, {
+            SETTINGS_SECRET_HEADER: TEST_SETTINGS_SECRET, "Content-Length": str(len(body))})
+        self.assert_error((status, json.loads(data)), 422, "invalid_body")
+
     def test_unknown_path_is_404(self):
         for method, path in (("POST", "/ask"), ("GET", "/runs"), ("POST", "/"), ("DELETE", "/limits"), ("POST", "/health")):
             with self.subTest(method=method, path=path):
@@ -149,3 +166,49 @@ class LogLineTest(RunnerTestCase):
         lines = self.lines_for(output, "log-limit-1")
         self.assertEqual(len(lines), 1, f"상한 거절의 로그 줄이 하나가 아니다: {lines}")
         self.assertIn("result=limit_reached", lines[0])
+
+
+class ClientDisconnectTest(RunnerTestCase):
+    """응답을 받기 전에 클라이언트가 끊으면 — 표준 오류에 traceback 이 아니라 표준 출력에 로그 한 줄
+    `<요청ID 또는 ->:claude-runner:client_disconnected …` 이고, 다음 요청은 평소대로다."""
+
+    def send_and_abandon(self, request_id):
+        """claude 가 도는 동안 클라이언트가 소켓을 끊는다(RST) — 실행 자리는 끊긴 소켓에 응답을 쓰게 된다."""
+        self.set_mode("block")
+        body = json.dumps({"purpose": "chat", "prompt": "hello", "request_id": request_id}).encode("utf-8")
+        connection = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        connection.sendall(b"POST /runs HTTP/1.1\r\nHost: runner\r\n"
+                           + f"{CALL_SECRET_HEADER}: {TEST_CALL_SECRET}\r\n".encode()
+                           + f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        self.wait_until(lambda: len(self.records()) == 1, 5, "요청이 claude 에 닿지 않았다")
+        # 닫을 때 남은 것을 버리고 바로 재설정을 보낸다 — 실행 자리의 쓰기가 끊긴 연결을 만나게
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        connection.close()
+        open(self.release_path, "w").close()
+
+    def test_disconnected_client_leaves_one_log_line_and_no_traceback(self):
+        with self.captured_output() as (standard_output, standard_error):
+            self.send_and_abandon("abandoned-1")
+            self.wait_until(lambda: "client_disconnected" in standard_output.getvalue()
+                            or "Traceback" in standard_error.getvalue(), 5,
+                            "끊긴 클라이언트에 대한 로그 줄도 traceback 도 없다")
+            # 같은 처리 안에서 뒤따르는 출력이 있으면 다 받도록 잠깐 더 붙잡는다
+            threading.Event().wait(0.3)
+        output, error_output = standard_output.getvalue(), standard_error.getvalue()
+        self.assertNotIn("Traceback", error_output, f"끊긴 클라이언트에 traceback 을 냈다: {error_output[:400]}")
+        lines = [line for line in output.splitlines() if "client_disconnected" in line]
+        self.assertEqual(len(lines), 1, f"끊긴 클라이언트의 로그 줄이 하나가 아니다: {lines}")
+        self.assertRegex(lines[0], r"^[A-Za-z0-9._-]+:claude-runner:client_disconnected\b")
+        run_lines = [line for line in output.splitlines() if line.startswith("abandoned-1:claude-runner:run ")]
+        self.assertEqual(len(run_lines), 1, f"끊긴 요청의 호출 로그 줄이 하나가 아니다: {run_lines}")
+        self.assertIn("result=succeeded", run_lines[0])
+
+    def test_next_request_after_disconnect_is_normal(self):
+        with self.captured_output() as (standard_output, _):
+            self.send_and_abandon("abandoned-2")
+            self.wait_until(lambda: "abandoned-2:claude-runner:run " in standard_output.getvalue(), 5,
+                            "끊긴 요청의 호출이 끝나지 않았다")
+            self.set_mode("json")
+            status, payload = self.run_claude(request_id="after-abandon")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["text"], FAKE_ANSWER.strip())

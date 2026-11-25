@@ -116,6 +116,58 @@ def json_result(result_text, **extra):
     return json.dumps(document, ensure_ascii=False)
 
 
+# 실행 자리의 표준 출력 상한(1MiB) — 경계의 안쪽 · 바깥쪽 출력을 만든다
+OUTPUT_LIMIT_BYTES = 1024 * 1024
+# 끝없는 출력 모드가 내는 양 — 읽는 동안 끊지 않는 실행 자리가 메모리에 다 받는 것이 보일 만큼 크고,
+# 고치기 전의 실행 자리에서 테스트가 끝없이 돌지 않게 유한하다
+ENDLESS_OUTPUT_BYTES = 160 * 1024 * 1024
+
+
+def read_process_environment(process_id):
+    """/proc/<pid>/environ 을 읽어 본다 — (결과 이름, 바이트 또는 None)."""
+    try:
+        with open(f"/proc/{process_id}/environ", "rb") as environment_file:
+            return "read", environment_file.read()
+    except PermissionError:
+        return "permission_denied", None
+    except OSError as error:
+        return type(error).__name__, None
+
+
+def record_parent_environment_attempt():
+    # 도구 차단이 풀린 claude 가 할 수 있는 일을 흉내 낸다: 자기를 띄운 프로세스(실행 자리)의 환경을 읽는다
+    parent_id = os.getppid()
+    parent_outcome, parent_bytes = read_process_environment(parent_id)
+    self_outcome, self_bytes = read_process_environment("self")
+    sensitive_values = [value for value in secret_values + [token_value] if value]
+    attempt = {
+        "parent_pid": parent_id,
+        "parent_outcome": parent_outcome,
+        "parent_has_secret": None if parent_bytes is None else any(
+            value.encode("utf-8") in parent_bytes for value in sensitive_values),
+        "self_outcome": self_outcome,
+        "self_has_token_name": None if self_bytes is None else (
+            CONFIG["token_environment_name"].encode("utf-8") + b"=") in self_bytes,
+    }
+    with open(CONFIG["parent_environment_path"], "w", encoding="utf-8") as attempt_file:
+        json.dump(attempt, attempt_file)
+
+
+def write_endless_output():
+    # 자식을 하나 띄워 표준 출력 파이프를 함께 쥐게 한 뒤 끝없이(유한한 큰 양) 낸다
+    grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+    with open(CONFIG["grandchild_path"], "w", encoding="utf-8") as grandchild_file:
+        grandchild_file.write(str(grandchild.pid))
+    chunk = b"z" * 65536
+    try:
+        for _ in range(ENDLESS_OUTPUT_BYTES // len(chunk)):
+            sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        os._exit(0)      # 실행 자리가 읽기를 끊었다 — 조용히 끝낸다
+    time.sleep(20)
+
+
 answer = CONFIG["answer"]
 token_text = token_value or ""
 exit_code = 0
@@ -174,6 +226,17 @@ elif mode == "leave_undeletable":
 elif mode == "leave_undeletable_sleep":
     replace_working_directory_with_file()
     time.sleep(10)
+elif mode == "read_parent_environment":
+    record_parent_environment_attempt()
+    sys.stdout.write(json_result(answer))
+elif mode == "endless_output":
+    write_endless_output()
+elif mode in ("output_at_limit", "output_over_limit"):
+    # 정상 JSON 뒤를 공백으로 채워 표준 출력이 꼭 상한(또는 상한 + 1 바이트)이 되게 한다
+    document_bytes = json_result(answer).encode("utf-8")
+    size = OUTPUT_LIMIT_BYTES + (1 if mode == "output_over_limit" else 0)
+    sys.stdout.flush()
+    sys.stdout.buffer.write(document_bytes + b" " * (size - len(document_bytes)))
 elif mode == "badbytes":
     sys.stdout.flush()
     sys.stdout.buffer.write(b"\xff\xfe\xfa\n")

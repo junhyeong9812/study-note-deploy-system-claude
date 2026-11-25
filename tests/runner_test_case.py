@@ -10,7 +10,10 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -86,6 +89,110 @@ def process_state(process_id):
     return content.rsplit(")", 1)[1].split()[0]
 
 
+def peak_memory_kilobytes(process_id):
+    """리눅스 /proc/<pid>/status 의 VmHWM(그 프로세스가 쓴 최대 상주 메모리, kB)."""
+    with open(f"/proc/{process_id}/status", encoding="utf-8") as status_file:
+        for line in status_file:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+    raise AssertionError(f"/proc/{process_id}/status 에 VmHWM 이 없다")
+
+
+class RunnerProcess:
+    """`python -m runner` 를 별도 프로세스로 띄운다 — 테스트 프로세스 자신의 성질(덤프 가능 등)을 바꾸지 않게.
+
+    표준 출력은 줄마다 모으고(시작 로그 줄에서 실제 포트를 읽는다), 표준 오류는 파일로 받는다.
+    """
+    STARTUP_PATTERN = re.compile(r"^-:claude-runner:startup listening port=(\d+)")
+
+    def __init__(self, environment, working_directory, standard_error_path):
+        self.environment = environment
+        self.working_directory = working_directory
+        self.standard_error_path = standard_error_path
+        self.process = None
+        self.port = None
+        self.output_lines = []
+        self.output_lock = threading.Lock()
+
+    def start(self, seconds=10):
+        standard_error_file = open(self.standard_error_path, "ab")
+        try:
+            self.process = subprocess.Popen(
+                [sys.executable, "-m", "runner"], cwd=self.working_directory, env=self.environment,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=standard_error_file,
+                start_new_session=True)
+        finally:
+            standard_error_file.close()
+        self.output_lines = []
+        self.port = None
+        reading_thread = threading.Thread(target=self.collect_output, args=(self.process,), daemon=True)
+        reading_thread.start()
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            with self.output_lock:
+                for line in self.output_lines:
+                    match = self.STARTUP_PATTERN.match(line)
+                    if match:
+                        self.port = int(match.group(1))
+            if self.port is not None:
+                if self.port == 0:
+                    raise AssertionError("시작 로그 줄의 포트가 0 이다 — 실제로 연 포트를 적어야 한다")
+                if self.answers_health():
+                    return
+            if self.process.poll() is not None:
+                break
+            time.sleep(0.05)
+        raise AssertionError(f"python -m runner 가 뜨지 않았다(종료 코드 {self.process.poll()}): "
+                             f"출력 {self.lines()[-5:]} 표준 오류 {self.standard_error()[-600:]!r}")
+
+    def answers_health(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        try:
+            connection.request("GET", "/health")
+            connection.getresponse().read()
+            return True
+        except OSError:
+            return False
+        finally:
+            connection.close()
+
+    def collect_output(self, process):
+        # 프로세스가 끝나 파이프가 닫히면(EOF) 여기서 닫는다 — 다른 스레드가 읽는 중에 닫지 않게
+        with process.stdout:
+            for raw_line in process.stdout:
+                with self.output_lock:
+                    self.output_lines.append(raw_line.decode("utf-8", "replace").rstrip("\n"))
+
+    def lines(self):
+        with self.output_lock:
+            return list(self.output_lines)
+
+    def standard_error(self):
+        if not os.path.exists(self.standard_error_path):
+            return ""
+        with open(self.standard_error_path, encoding="utf-8", errors="replace") as standard_error_file:
+            return standard_error_file.read()
+
+    @property
+    def pid(self):
+        return self.process.pid
+
+    def kill(self):
+        """kill -9 — 정리할 틈을 주지 않는다."""
+        self.process.kill()
+        self.process.wait(10)
+
+    def stop(self):
+        if self.process is None or self.process.poll() is not None:
+            return
+        self.process.terminate()
+        try:
+            self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(5)
+
+
 class RunnerTestCase(unittest.TestCase):
     raise_limits_in_setup = True   # 상한 자체를 보지 않는 테스트는 상한을 넓혀 둔다
     use_real_purposes = False      # True 면 실행 자리의 용도 표 그대로(시간 상한 120초)
@@ -115,6 +222,7 @@ class RunnerTestCase(unittest.TestCase):
         self.release_path = os.path.join(self.work_root, "release")
         self.started_path = os.path.join(self.work_root, "started")
         self.grandchild_path = os.path.join(self.work_root, "grandchild")
+        self.parent_environment_path = os.path.join(self.work_root, "parent-environment.json")
         self.ledger_path = os.path.join(self.work_root, "data", "ledger.sqlite3")
         os.mkdir(os.path.dirname(self.ledger_path))
         self.fake_claude_path = self.install_fake_claude()
@@ -134,6 +242,7 @@ class RunnerTestCase(unittest.TestCase):
                 "record_path": self.record_path, "control_path": self.control_path,
                 "release_path": self.release_path, "started_path": self.started_path,
                 "grandchild_path": self.grandchild_path,
+                "parent_environment_path": self.parent_environment_path,
                 "running_lock_path": os.path.join(self.work_root, "running.lock"),
                 "running_count_path": os.path.join(self.work_root, "running.count"),
                 "token_environment_name": TOKEN_ENVIRONMENT_NAME,
@@ -189,6 +298,51 @@ class RunnerTestCase(unittest.TestCase):
         if config_overrides:
             self.config = self.make_config(**config_overrides)
         self.start_server()
+
+    def use_runner_process(self):
+        """이 테스트의 서버를 `python -m runner` 별도 프로세스로 바꾼다 — 같은 장부 · 같은 가짜 claude · 같은 임시 폴더 뿌리.
+
+        프로세스 자체의 성질(덤프 불가 · 최대 메모리 · kill -9)을 보는 테스트가 쓴다. 시계는 실제 시계다.
+        """
+        self.http_server.stopped_by_test = True
+        self.stop_server()
+        self.runner_process = RunnerProcess(self.runner_process_environment(), self.launch_directory,
+                                            os.path.join(self.work_root, "runner-process-stderr.txt"))
+        self.addCleanup(self.runner_process.stop)
+        self.addCleanup(self.end_leftover_fake_processes)
+        self.runner_process.start()
+        self.port = self.runner_process.port
+        return self.runner_process
+
+    def runner_process_environment(self):
+        home_directory = os.path.join(self.work_root, "home")
+        os.makedirs(home_directory, exist_ok=True)
+        return {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home_directory, "LANG": "C.UTF-8",
+            "PYTHONPATH": REPOSITORY_DIRECTORY, "PYTHONDONTWRITEBYTECODE": "1",
+            "TMPDIR": self.runner_temp_root,
+            "CLAUDE_RUNNER_SECRET": TEST_CALL_SECRET, "CLAUDE_RUNNER_SETTINGS_SECRET": TEST_SETTINGS_SECRET,
+            TOKEN_ENVIRONMENT_NAME: TEST_TOKEN, "CLAUDE_RUNNER_LEDGER_PATH": self.ledger_path,
+            "CLAUDE_RUNNER_CLAUDE_PATH": self.fake_claude_path,
+            # 임시 포트(0)에 루프백으로 — 실제로 연 포트는 시작 로그 줄에서 읽는다
+            "CLAUDE_RUNNER_HOST": "127.0.0.1", "CLAUDE_RUNNER_PORT": "0",
+        }
+
+    def end_leftover_fake_processes(self):
+        """kill -9 등으로 거두는 쪽이 사라진 가짜 claude 가 남지 않게 — 이 테스트의 가짜만(명령 줄로 확인)."""
+        if not os.path.exists(self.started_path):
+            return
+        with open(self.started_path, encoding="utf-8") as started_file:
+            process_ids = [int(line) for line in started_file if line.strip()]
+        for process_id in process_ids:
+            try:
+                with open(f"/proc/{process_id}/cmdline", "rb") as command_file:
+                    command_line = command_file.read()
+            except OSError:
+                continue
+            if self.fake_claude_path.encode("utf-8") in command_line:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(process_id, signal.SIGKILL)
 
     def set_mode(self, mode):
         with open(self.control_path, "w", encoding="utf-8") as control_file:
