@@ -4,6 +4,7 @@
 실패 {"success": false, "error": {"code": …, "detail"?: …}}.
 """
 import json
+import os
 import re
 import socket
 import sqlite3
@@ -251,3 +252,37 @@ class InternalErrorLogTest(RunnerTestCase):
             self.settings_request("GET", "/usage")
         status, payload = self.health()
         self.assertEqual(status, 200, payload)
+
+
+class LaunchFailureLogTest(RunnerTestCase):
+    """사전 검사(있고 실행할 수 있음)는 지나지만 띄우지 못하는 claude — 해석기가 없는 shebang.
+    500 internal · 장부에 failed 한 건(세는 쪽이 닫힌 쪽) · 표준 출력에
+    `<요청ID>:claude-runner:internal_error path=/runs type=<예외 종류>` 한 줄. 예외의 글(경로 등)은 싣지 않는다."""
+
+    MISSING_INTERPRETER = "/nonexistent-interpreter-for-test/python-missing"
+
+    def setUp(self):
+        super().setUp()
+        broken = os.path.join(self.work_root, "bin", "claude-with-missing-interpreter")
+        with open(broken, "w", encoding="utf-8") as broken_file:
+            broken_file.write(f"#!{self.MISSING_INTERPRETER}\nprint('never runs')\n")
+        os.chmod(broken, 0o755)
+        self.restart_server(claude_path=broken)
+
+    def test_launch_failure_is_500_counted_and_logged_by_type(self):
+        status, payload = self.health()
+        self.assertEqual((status, payload["claude_available"]), (200, True), "준비가 틀렸다: 사전 검사에서 걸렸다")
+        with self.captured_output() as (standard_output, standard_error):
+            result = self.run_claude(request_id="launch-failure-1")
+        self.assert_error(result, 500, "internal")
+        output, error_output = standard_output.getvalue(), standard_error.getvalue()
+        lines = [line for line in output.splitlines() if ":internal_error" in line]
+        self.assertEqual(len(lines), 1, f"띄우지 못한 호출의 internal_error 줄이 하나가 아니다: {output.splitlines()}")
+        self.assertRegex(lines[0], r"^launch-failure-1:claude-runner:internal_error path=/runs type=[A-Za-z_][A-Za-z0-9_]*$")
+        for leaked in (self.MISSING_INTERPRETER, "No such file", "Traceback"):
+            self.assertNotIn(leaked, output, f"로그에 예외의 글이 있다({leaked})")
+            self.assertNotIn(leaked, error_output, f"표준 오류에 예외의 글이 있다({leaked})")
+        usage = self.usage()
+        rows = {row["request_id"]: row["result"] for row in usage["recent"]}
+        self.assertEqual(rows, {"launch-failure-1": "failed"}, "띄우다 실패한 호출이 장부에 failed 한 건이 아니다")
+        self.assertEqual(usage["total"]["today"], 1, "띄우다 실패한 호출을 세지 않았다(세는 쪽이 닫힌 쪽)")

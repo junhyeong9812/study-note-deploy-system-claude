@@ -159,6 +159,107 @@ class OwnLedgerDirectoryTest(unittest.TestCase):
         self.assertEqual(self.chown_calls, [], "root 가 아닌데 소유를 바꾸려 했다")
 
 
+class OwnLedgerDirectoryThroughSymlinkTest(unittest.TestCase):
+    """장부 폴더의 실제 경로(realpath)가 설정한 경로와 다르면(중간 또는 폴더 자신이 링크) 아무것도 chown 하지 않고
+    OSError(의 하위형)를 낸다 — main 은 그것을 `-:claude-runner:startup ledger_owner=unchanged` 한 줄로 알리고 뜬다."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="ledger-link-test-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.real_directory = os.path.join(self.root, "real")
+        os.makedirs(os.path.join(self.real_directory, "inner"))
+        open(os.path.join(self.real_directory, "claude-runner.sqlite3"), "w").close()
+        open(os.path.join(self.real_directory, "inner", "claude-runner.sqlite3"), "w").close()
+        self.link = os.path.join(self.root, "link")
+        os.symlink(self.real_directory, self.link)
+        self.chown_calls = []
+
+    def own_as_root(self, ledger_path):
+        with mock.patch.object(os, "geteuid", lambda: 0), mock.patch.object(os, "getuid", lambda: 0), \
+                mock.patch.object(os, "chown", lambda path, *arguments, **keywords: self.chown_calls.append(path)):
+            privileges_module().own_ledger_directory(ledger_path, RUN_AS_ID, RUN_AS_ID)
+
+    def test_directory_that_is_a_link_is_not_owned(self):
+        with self.assertRaises(OSError, msg="장부 폴더가 링크인데 그대로 진행했다"):
+            self.own_as_root(os.path.join(self.link, "claude-runner.sqlite3"))
+        self.assertEqual(self.chown_calls, [], f"링크를 따라 소유를 바꿨다: {self.chown_calls}")
+
+    def test_link_in_the_middle_of_the_path_is_not_owned(self):
+        with self.assertRaises(OSError, msg="장부 경로 중간에 링크가 있는데 그대로 진행했다"):
+            self.own_as_root(os.path.join(self.link, "inner", "claude-runner.sqlite3"))
+        self.assertEqual(self.chown_calls, [], f"링크를 따라 소유를 바꿨다: {self.chown_calls}")
+
+    def test_path_without_links_is_owned_as_before(self):
+        self.own_as_root(os.path.join(self.real_directory, "inner", "claude-runner.sqlite3"))
+        self.assertEqual(sorted(self.chown_calls), sorted([os.path.join(self.real_directory, "inner"),
+                                                          os.path.join(self.real_directory, "inner", "claude-runner.sqlite3")]))
+
+    def test_main_reports_unchanged_owner_and_still_starts(self):
+        entry = importlib.import_module("runner.__main__")
+        printed, created = [], []
+        config = RunnerConfig.from_environment({"CLAUDE_RUNNER_LEDGER_PATH": os.path.join(self.link, "claude-runner.sqlite3")})
+
+        def fake_create_server(address, server_config, *rest, **keywords):
+            created.append(address)
+            server = mock.Mock()
+            server.server_address = ("127.0.0.1", 15299)
+            return server
+
+        with mock.patch.object(entry.RunnerConfig, "from_environment", staticmethod(lambda environment: config)), \
+                mock.patch.object(entry, "drop_privileges", lambda user_id, group_id: None), \
+                mock.patch.object(entry, "make_undumpable", lambda: True), \
+                mock.patch.object(entry, "create_server", fake_create_server), \
+                mock.patch.object(os, "geteuid", lambda: 0), mock.patch.object(os, "getuid", lambda: 0), \
+                mock.patch.object(os, "chown", lambda path, *arguments, **keywords: self.chown_calls.append(path)), \
+                mock.patch.object(entry, "home_directory", lambda user_id: self.root, create=True), \
+                mock.patch.dict(os.environ, {}), \
+                mock.patch("builtins.print", lambda *arguments, **keywords: printed.append(" ".join(map(str, arguments)))):
+            entry.main()
+        self.assertEqual(self.chown_calls, [])
+        self.assertIn("-:claude-runner:startup ledger_owner=unchanged", printed)
+        self.assertEqual(len(created), 1, "장부 소유를 못 맞췄다고 뜨지 않았다")
+
+
+class HomeDirectoryTest(unittest.TestCase):
+    """내려간 뒤(main 은 drop_privileges 다음에 부른다 — 그래서 새 폴더는 내려간 사용자 자신이 만들고 그의 것이다)
+    claude 가 넘겨받을 HOME. passwd 에 없는 id(또는 홈을 쓸 수 없음)면 공용 임시 폴더 자체가 아니라
+    그 안에 새로 만든 0700 폴더를 돌려준다."""
+
+    def setUp(self):
+        self.temporary_root = os.path.realpath(tempfile.mkdtemp(prefix="home-directory-test-"))
+        self.addCleanup(shutil.rmtree, self.temporary_root, True)
+        patch = mock.patch.object(tempfile, "tempdir", self.temporary_root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def unknown_user(self):
+        def missing(user_id):
+            raise KeyError(f"getpwuid(): uid not found: {user_id}")
+        return mock.patch("pwd.getpwuid", missing)
+
+    def test_unknown_user_gets_a_new_private_directory_inside_the_temporary_root(self):
+        with self.unknown_user():
+            home = privileges_module().home_directory(424242)
+        self.assertNotEqual(os.path.realpath(home), self.temporary_root, "공용 임시 폴더 자체를 HOME 으로 줬다")
+        self.assertEqual(os.path.dirname(os.path.realpath(home)), self.temporary_root, "임시 폴더 뿌리 안의 폴더가 아니다")
+        self.assertTrue(os.path.isdir(home))
+        self.assertEqual(os.stat(home).st_mode & 0o777, 0o700, f"HOME 의 권한이 0700 이 아니다: {oct(os.stat(home).st_mode)}")
+        self.assertEqual(os.stat(home).st_uid, os.geteuid(), "HOME 이 지금(내려간) 사용자의 것이 아니다")
+        self.assertFalse(os.path.islink(home))
+
+    def test_new_home_for_unknown_user_starts_empty(self):
+        with self.unknown_user():
+            first = privileges_module().home_directory(424242)
+        self.assertEqual(os.listdir(first), [], "새 HOME 이 비어 있지 않다")
+
+    def test_known_user_with_writable_home_keeps_that_home(self):
+        own_home = os.path.join(self.temporary_root, "existing-home")
+        os.mkdir(own_home)
+        entry = mock.Mock(pw_dir=own_home)
+        with mock.patch("pwd.getpwuid", lambda user_id: entry):
+            self.assertEqual(privileges_module().home_directory(424242), own_home)
+
+
 class RunAsConfigTest(unittest.TestCase):
     def test_run_as_ids_default_to_10001(self):
         config = RunnerConfig.from_environment({})

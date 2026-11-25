@@ -279,30 +279,41 @@ class PurposeTimeoutIsUsedTest(RunnerTestCase):
 class ExchangeFailureTest(RunnerTestCase):
     """claude 와 주고받는 도중 예기치 않은 예외가 나도 프로세스 그룹을 끝낸다 — 기다리느라 실행 자리를 붙잡지 않는다.
 
-    주고받기(runner.claude_process.exchange)가 쓰는 selectors.DefaultSelector 를 바꿔치기해 select 에서 예외를 낸다.
+    주고받기(runner.claude_process.exchange)가 쓰는 selectors.DefaultSelector 를 바꿔치기해 select 에서 예외를 낸다 —
+    시간이 아니라 사건을 기다린다: 가짜가 자식을 띄워 그 표시 파일을 남긴 뒤에(상한 10초) 예외를 낸다.
     가짜는 자식을 띄워 표준 출력을 쥐게 한 뒤 10초 잔다(자식은 30초).
     """
 
     def exploding_selector_class(self):
         from runner import claude_process
         original = claude_process.selectors.DefaultSelector
+        grandchild_path = self.grandchild_path
+        self.raised_at = []
 
         class ExplodingSelector(original):
-            def select(self, timeout=None):
-                time.sleep(0.8)      # 가짜가 뜨고 자식을 띄울 틈
+            def select(selector, timeout=None):
+                deadline = time.monotonic() + 10
+                while not os.path.exists(grandchild_path) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.raised_at.append(time.monotonic())
                 raise RuntimeError("selector failed by test")
 
         return mock.patch.object(claude_process.selectors, "DefaultSelector", ExplodingSelector)
 
     def test_exception_while_exchanging_ends_the_process_group_and_frees_the_runner(self):
         self.set_mode("grandchild_sleep")
-        started = time.monotonic()
         with self.exploding_selector_class(), self.captured_output():
             result = self.run_claude(request_id="exchange-failure-1")
-        elapsed = time.monotonic() - started
+        answered_at = time.monotonic()
         self.assert_error(result, 500, "internal")
+        self.assertTrue(os.path.exists(self.grandchild_path), "가짜가 10초 안에 자식을 띄우지 못했다(준비 실패)")
+        self.assertEqual(len(self.raised_at), 1, "바꿔치기한 select 가 예외를 내지 않았다(준비 실패)")
+        # 가짜는 자식을 띄운 뒤 10초 잔다 — 예외 뒤 그만큼 걸렸다면 그룹을 끝내지 않고 끝나기를 기다린 것이다
+        elapsed = answered_at - self.raised_at[0]
         self.assertLess(elapsed, 5, f"주고받기의 예외 뒤 claude 가 끝나기를 기다렸다({elapsed:.1f}초 — 가짜는 10초 잔다)")
-        claude_id = self.records()[0]["pid"]
+        # claude 의 식별은 뜨자마자 적는 파일에서 — 표준 입력을 읽은 뒤 적는 기록은 없을 수 있다
+        with open(self.started_path, encoding="utf-8") as started_file:
+            claude_id = int(started_file.read().split()[0])
         self.wait_until(lambda: process_state(claude_id) is None, 3,
                         f"주고받기의 예외 뒤 claude 프로세스({claude_id})가 남아 있다")
         self.wait_until(lambda: os.path.exists(self.grandchild_path), 2, "가짜가 자식을 띄우지 못했다")

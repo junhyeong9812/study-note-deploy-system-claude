@@ -120,7 +120,9 @@ class SlowConnectionTest(RunnerTestCase):
     def test_slots_come_back_after_slow_connections_are_cut(self):
         for _ in range(MAX_CONNECTIONS):
             self.open_connection(b"GET /health HTTP/1.1\r\n")
-        time.sleep(DEADLINE_SECONDS + CLOSE_GRACE_SECONDS)
+        # 시간이 아니라 사건을 — 서버가 느린 연결들을 모두 닫은 뒤에 헬스를 본다
+        self.wait_until(lambda: all(closed_by_peer(connection) for connection in self.connections),
+                        DEADLINE_SECONDS + CLOSE_GRACE_SECONDS + 5, "기한이 지나도 서버가 느린 연결들을 닫지 않았다")
         status, payload = self.health()
         self.assertEqual(status, 200, f"기한이 지난 느린 연결들이 자리를 놓지 않았다: {payload}")
 
