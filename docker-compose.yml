@@ -1,0 +1,26 @@
+# Claude 실행 자리 — 한 컨테이너(동시에 한 건 · 장부는 SQLite 파일 하나라 두 자리로 띄우지 않는다).
+# 배포는 ci-cd agent 가 한다: CI 가 커밋 태그로 빌드하고, CD 가 그 태그로 이 컨테이너를 바꾼 뒤 /health 를 본다.
+services:
+  claude-runner:
+    build: .
+    image: claude-runner:${IMAGE_TAG:-local}
+    container_name: claude-runner
+    # 값은 서버의 .env 에서 읽는다(git 에 없다). 컨테이너에는 아래 이름만 넘긴다.
+    environment:
+      CLAUDE_RUNNER_SECRET: ${CLAUDE_RUNNER_SECRET:-}
+      CLAUDE_RUNNER_SETTINGS_SECRET: ${CLAUDE_RUNNER_SETTINGS_SECRET:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      CLAUDE_RUNNER_LEDGER_PATH: /data/claude-runner.sqlite3   # 아래 볼륨과 짝
+    ports:
+      - "${BIND_ADDR:?set-in-env}:15200:15200"   # LAN 에만 연다 — backend 와 어드민 서버가 부른다
+    volumes:
+      - claude-runner-data:/data                 # 사용량 장부 · 상한 — 다시 떠도 남는다
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:15200/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  claude-runner-data:
