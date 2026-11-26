@@ -13,8 +13,14 @@ from tests.runner_test_case import REPOSITORY_DIRECTORY
 
 
 class PurposeTableTest(unittest.TestCase):
-    def test_purposes_start_with_chat_only(self):
-        self.assertEqual(set(PURPOSES), {"chat"}, "처음 용도는 chat 하나다(⑩ · ⑫ 은 그 조각이 더한다)")
+    def test_purposes_are_chat_and_analysis(self):
+        self.assertEqual(set(PURPOSES), {"chat", "analysis"}, "용도는 chat 과 analysis(⑫ 12-3) 다(⑩ 은 그 조각이 더한다)")
+
+    def test_purpose_names_fit_what_the_admin_reads(self):
+        # 어드민은 용도의 목록을 실행 자리의 응답에서 읽고 이름의 꼴과 개수만 본다(⑪-4a)
+        self.assertTrue(1 <= len(PURPOSES) <= 8, f"용도가 1~8개가 아니다: {sorted(PURPOSES)}")
+        for name in PURPOSES:
+            self.assertRegex(name, r"^[a-z][a-z0-9_]{0,31}$")
 
     def test_chat_purpose_values(self):
         self.assertIn("chat", PURPOSES)

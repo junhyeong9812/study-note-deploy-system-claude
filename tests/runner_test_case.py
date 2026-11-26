@@ -52,6 +52,12 @@ EXPECTED_CHAT_ARGUMENTS = [
 ]
 
 
+def analysis_purpose_for_tests(timeout_seconds=2.0):
+    """테스트가 쓰는 analysis 용도 — 실행 자리의 용도 표의 값 그대로에 시간 상한만 짧게."""
+    from runner.purposes import PURPOSES
+    return dataclasses.replace(PURPOSES["analysis"], timeout_seconds=timeout_seconds)
+
+
 def chat_purpose_for_tests(timeout_seconds=2.0, output_format="json"):
     """테스트가 쓰는 chat 용도 — 시간 상한만 짧게(가짜가 0.3초 기다리므로 여유를 둔다)."""
     return Purpose(name="chat", model="sonnet", timeout_seconds=timeout_seconds,
@@ -229,12 +235,20 @@ class RunnerTestCase(unittest.TestCase):
 
         self.clock = FakeClock()
         self.config = self.make_config()
-        self.purposes = None if self.use_real_purposes else {"chat": chat_purpose_for_tests()}
+        self.purposes = None if self.use_real_purposes else self.purposes_for_test()
         self.start_server()
         if self.raise_limits_in_setup:
             self.set_limits(total=WIDE_LIMITS, chat=WIDE_LIMITS)
 
     # --- 준비 ---
+    def purposes_for_test(self):
+        """이 테스트의 서버가 받는 용도 표 — 기본은 chat 하나(시간 상한만 짧게). 용도를 더 보는 테스트가 바꾼다."""
+        return {"chat": chat_purpose_for_tests()}
+
+    def configured_purpose_names(self):
+        from runner.purposes import PURPOSES
+        return list(self.purposes if self.purposes is not None else PURPOSES)
+
     def install_fake_claude(self):
         config_path = os.path.join(self.work_root, "fake-claude-config.json")
         with open(config_path, "w", encoding="utf-8") as config_file:
@@ -242,6 +256,7 @@ class RunnerTestCase(unittest.TestCase):
                 "record_path": self.record_path, "control_path": self.control_path,
                 "release_path": self.release_path, "started_path": self.started_path,
                 "grandchild_path": self.grandchild_path,
+                "raw_output_path": os.path.join(self.work_root, "raw-output"),
                 "parent_environment_path": self.parent_environment_path,
                 "running_lock_path": os.path.join(self.work_root, "running.lock"),
                 "running_count_path": os.path.join(self.work_root, "running.count"),
@@ -344,6 +359,13 @@ class RunnerTestCase(unittest.TestCase):
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(process_id, signal.SIGKILL)
 
+    def set_raw_output(self, output):
+        """가짜 claude 가 표준 출력에 그대로 낼 것(글이면 UTF-8) — 모드를 raw_output 으로 둔다."""
+        data = output.encode("utf-8") if isinstance(output, str) else output
+        with open(os.path.join(self.work_root, "raw-output"), "wb") as raw_file:
+            raw_file.write(data)
+        self.set_mode("raw_output")
+
     def set_mode(self, mode):
         with open(self.control_path, "w", encoding="utf-8") as control_file:
             control_file.write(mode)
@@ -408,12 +430,16 @@ class RunnerTestCase(unittest.TestCase):
         headers = {} if secret is None else {SETTINGS_SECRET_HEADER: secret}
         return self.json_request(method, path, document, headers)
 
-    def limits_document(self, total, chat, enabled=True, changed_by="admin-test"):
-        return {"enabled": enabled, "total": dict(total), "purposes": {"chat": dict(chat)},
+    def limits_document(self, total, chat, enabled=True, changed_by="admin-test", purposes=None):
+        """PUT /limits 의 몸 — 용도별 몫은 이 서버가 받는 용도 전부(따로 주지 않으면 chat 의 값을 모든 용도에)."""
+        if purposes is None:
+            purposes = {name: dict(chat) for name in self.configured_purpose_names()}
+        return {"enabled": enabled, "total": dict(total), "purposes": {name: dict(pair) for name, pair in purposes.items()},
                 "changed_by": changed_by}
 
-    def set_limits(self, total, chat, enabled=True, changed_by="admin-test"):
-        status, payload = self.settings_request("PUT", "/limits", self.limits_document(total, chat, enabled, changed_by))
+    def set_limits(self, total, chat, enabled=True, changed_by="admin-test", purposes=None):
+        status, payload = self.settings_request("PUT", "/limits",
+                                                self.limits_document(total, chat, enabled, changed_by, purposes))
         if status != 200:
             raise AssertionError(f"PUT /limits 로 상한을 정하지 못했다: {status} {payload}")
         return payload
