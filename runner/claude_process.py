@@ -12,7 +12,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 
-from runner.analysis_answer import DuplicateField, parse_json, read_answer
+from runner.analysis_answer import DuplicateField, parse_json, read_answer, writable
 
 # 질문의 첫 글자('!' '/' '-' '#' '@')가 입력의 첫 글자가 되지 않게 한다 — 차단의 겹은 아니다(글로 뒤집힐 수 있다).
 # 실제 claude 로 잰 문장 그대로다 — 바꾸면 다시 잰다.
@@ -143,7 +143,7 @@ def read_output(output, purpose):
             document = parse_json(output_text) if purpose.answer_schema is not None else json.loads(output_text)
         except DuplicateField:
             return ClaudeResult(result="failed", error_code="invalid_answer")
-        except ValueError:
+        except (ValueError, RecursionError):     # 아주 깊게 겹친 출력도 깨진 출력이다
             return ClaudeResult(result="failed", error_code="bad_output")
         if not isinstance(document, dict):
             return ClaudeResult(result="failed", error_code="bad_output")
@@ -156,7 +156,8 @@ def read_output(output, purpose):
             if answer is None:
                 return ClaudeResult(result="failed", error_code="invalid_answer")
             return ClaudeResult(result="succeeded", answer=answer, usage=read_usage(document.get("usage")))
-        if not isinstance(document.get("result"), str):
+        # UTF-8 로 쓸 수 없는 글(짝 없는 서로게이트)은 응답을 쓸 때 깨진다 — 받지 않는다
+        if not isinstance(document.get("result"), str) or not writable(document["result"]):
             return ClaudeResult(result="failed", error_code="bad_output")
         answer, usage = document["result"].strip(), read_usage(document.get("usage"))
     else:

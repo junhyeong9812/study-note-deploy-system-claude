@@ -6,6 +6,7 @@
 """
 import json
 import re
+import unicodedata
 
 # claude 에 --json-schema 로 주는 것과 돌아온 답을 검증하는 것이 이 하나다
 ANALYSIS_ANSWER_SCHEMA = {
@@ -21,6 +22,8 @@ ANALYSIS_ANSWER_SCHEMA = {
     "required": ["cause", "evidence", "confidence", "remedy", "recommended_action"],
     "additionalProperties": False,
 }
+# 보이지 않는 글자의 유니코드 범주 — 공백(Z*) · 제어(Cc) · 서식(Cf). 파이썬 re 의 \S 는 U+200B · U+FEFF · NUL 을 보이는 글자로 센다
+INVISIBLE_CATEGORIES = ("Zs", "Zl", "Zp", "Cc", "Cf")
 # 결과 글을 바깥에서 정확히 한 겹 싼 코드 울타리(```json 또는 ```) — 앞뒤에 다른 글이 있으면 맞지 않는다
 OUTER_CODE_FENCE = re.compile(r"\A```(?:json)?\s(.*)```\Z", re.DOTALL)
 
@@ -42,6 +45,19 @@ def parse_json(text):
     return json.loads(text, object_pairs_hook=object_without_duplicates)
 
 
+def writable(text):
+    """UTF-8 로 쓸 수 있는 글인가 — 짝 없는 서로게이트는 검증을 지나도 응답을 쓸 때 깨진다."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def has_visible_character(text):
+    return any(unicodedata.category(character) not in INVISIBLE_CATEGORIES for character in text)
+
+
 def matches(schema, value):
     """이 저장소의 스키마가 쓰는 낱말(type · enum · 길이 · pattern · 항목 수 · 필수 칸)만 본다."""
     if schema["type"] == "object":
@@ -52,11 +68,12 @@ def matches(schema, value):
         return (type(value) is list and schema["minItems"] <= len(value) <= schema["maxItems"]
                 and all(matches(schema["items"], item) for item in value))
     # 글 — bool 이 통과하지 않게 type 으로 가른다
-    if type(value) is not str:
+    if type(value) is not str or not writable(value):
         return False
     if "enum" in schema:
         return value in schema["enum"]
-    return schema["minLength"] <= len(value) <= schema["maxLength"] and re.search(schema["pattern"], value) is not None
+    # pattern("\\S" — 빈칸만은 안 됨)은 claude 에 주는 꼴이고, 여기서는 그보다 엄격하게 보이는 글자가 하나라도 있는지 본다
+    return schema["minLength"] <= len(value) <= schema["maxLength"] and has_visible_character(value)
 
 
 def read_answer(document):
