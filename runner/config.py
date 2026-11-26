@@ -7,6 +7,14 @@ DEFAULT_LEDGER_PATH = "/data/claude-runner.sqlite3"
 DEFAULT_RUN_AS_ID = 10001      # 이미지의 사용자 runner
 
 
+def switch(environment, name):
+    """on | off — 없거나 빈 값은 on. 그 밖의 값은 ValueError(뜨지 않는다 — 잘못 쓴 값을 조용히 on 으로 읽지 않게)."""
+    text = environment.get(name) or "on"
+    if text not in ("on", "off"):
+        raise ValueError(f"{name} 는 on 또는 off 여야 한다")
+    return text == "on"
+
+
 def positive_id(environment, name):
     """uid · gid — 없으면 기본값. 0(root) · 음수 · 정수가 아닌 값은 ValueError(뜨지 않는다)."""
     text = environment.get(name)
@@ -34,6 +42,8 @@ class RunnerConfig:
     # root 로 뜬 서버가 포트를 열기 전에 내려갈 사용자 · 그룹
     run_as_user_id: int = DEFAULT_RUN_AS_ID
     run_as_group_id: int = DEFAULT_RUN_AS_ID
+    # 분석에 --json-schema 를 주는가 — 도구를 끈 채로 스키마 인자가 동작하지 않는 claude 판이면 운영자가 끈다
+    analysis_schema_argument: bool = True
 
     @classmethod
     def from_environment(cls, environment):
@@ -46,4 +56,5 @@ class RunnerConfig:
             ledger_path=environment.get("CLAUDE_RUNNER_LEDGER_PATH") or DEFAULT_LEDGER_PATH,
             run_as_user_id=positive_id(environment, "CLAUDE_RUNNER_USER_ID"),
             run_as_group_id=positive_id(environment, "CLAUDE_RUNNER_GROUP_ID"),
+            analysis_schema_argument=switch(environment, "CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT"),
         )

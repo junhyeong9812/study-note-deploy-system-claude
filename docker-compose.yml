@@ -12,6 +12,7 @@ services:
       CLAUDE_RUNNER_SETTINGS_SECRET: ${CLAUDE_RUNNER_SETTINGS_SECRET:-}
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       CLAUDE_RUNNER_LEDGER_PATH: /data/claude-runner.sqlite3   # 아래 볼륨과 짝
+      CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT: ${CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT:-}   # 빈 값이면 on
     ports:
       - "${BIND_ADDR:?set-in-env}:15200:15200"   # LAN 에만 연다 — backend 와 어드민 서버가 부른다
     volumes:
