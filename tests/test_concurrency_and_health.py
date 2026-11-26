@@ -11,7 +11,7 @@ import threading
 from tests.runner_test_case import TEST_TOKEN, RunnerTestCase
 
 HEALTH_KEYS = {"status", "ledger_readable", "ledger_writable", "claude_available", "token_configured",
-               "running", "enabled"}
+               "running", "enabled", "consecutive_failures"}
 # SQLite 파일 머리의 "쓰기 판" 바이트(오프셋 18) — 2 보다 크면 SQLite 는 그 파일을 읽기만 한다(소유자 · root 무관)
 SQLITE_WRITE_VERSION_OFFSET = 18
 
@@ -88,7 +88,7 @@ class HealthTest(BlockedRunMixin, RunnerTestCase):
         self.assertEqual(set(payload), HEALTH_KEYS, "헬스의 칸이 정한 것과 다르다(토큰의 길이 등을 내면 안 된다)")
         self.assertEqual(payload, {"status": "ok", "ledger_readable": True, "ledger_writable": True,
                                    "claude_available": True, "token_configured": True,
-                                   "running": False, "enabled": True})
+                                   "running": False, "enabled": True, "consecutive_failures": 0})
         self.assertEqual(self.started_count(), 0, "헬스가 claude 를 불렀다")
 
     def test_health_shows_token_presence_only(self):
