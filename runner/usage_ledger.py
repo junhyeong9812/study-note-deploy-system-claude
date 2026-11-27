@@ -17,6 +17,8 @@ TOTAL_SCOPE = "total"
 COUNTED_RESULTS = ("running", "succeeded", "failed", "timed_out", "interrupted")
 RECENT_ROWS = 50
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+# 결과를 낸 자식의 길 — claude 를 띄운 줄에만 적는다(거절의 줄은 NULL)
+PATHS = ("api", "subscription")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -27,7 +29,8 @@ CREATE TABLE IF NOT EXISTS calls (
     purpose TEXT NOT NULL,
     result TEXT NOT NULL,
     duration_ms INTEGER NOT NULL,
-    usage TEXT
+    usage TEXT,
+    path TEXT
 );
 CREATE INDEX IF NOT EXISTS calls_by_time ON calls (started_epoch);
 CREATE TABLE IF NOT EXISTS limits (
@@ -75,6 +78,9 @@ class UsageLedger:
         """
         with self.connect() as connection, connection:
             connection.executescript(SCHEMA)
+            # 길의 칸이 생기기 전의 장부 파일 — 칸을 더한다(옛 줄은 NULL 로 남아 길마다의 수에 들지 않는다)
+            if "path" not in [row[1] for row in connection.execute("PRAGMA table_info(calls)")]:
+                connection.execute("ALTER TABLE calls ADD COLUMN path TEXT")
             for scope in [TOTAL_SCOPE, *self.purpose_names]:
                 connection.execute("INSERT OR IGNORE INTO limits (scope, per_day, per_hour) VALUES (?, ?, ?)",
                                    (scope, DEFAULT_PER_DAY, DEFAULT_PER_HOUR))
@@ -97,19 +103,22 @@ class UsageLedger:
                 "purposes": {name: pairs[name] for name in self.purpose_names},
                 "changed_at": changed_at, "changed_by": changed_by}
 
-    def count(self, connection, comparison, since, moment, purpose=None):
+    def count(self, connection, comparison, since, moment, purpose=None, path=None):
         statement = (f"SELECT COUNT(*) FROM calls WHERE started_epoch {comparison} ? AND started_epoch <= ? "
                      f"AND result IN ({', '.join('?' * len(COUNTED_RESULTS))})")
         parameters = [since.timestamp(), moment.timestamp(), *COUNTED_RESULTS]
         if purpose is not None:
             statement += " AND purpose = ?"
             parameters.append(purpose)
+        if path is not None:
+            statement += " AND path = ?"
+            parameters.append(path)
         return connection.execute(statement, parameters).fetchone()[0]
 
-    def counts(self, connection, moment, purpose=None):
+    def counts(self, connection, moment, purpose=None, path=None):
         # 하루는 자정 그 순간의 것을 넣고(>=), 한 시간은 꼭 60분 전의 것을 뺀다(>) — 위쪽은 둘 다 지금까지(<=)
-        return {"today": self.count(connection, ">=", day_start(moment), moment, purpose),
-                "last_hour": self.count(connection, ">", moment - timedelta(hours=1), moment, purpose)}
+        return {"today": self.count(connection, ">=", day_start(moment), moment, purpose, path),
+                "last_hour": self.count(connection, ">", moment - timedelta(hours=1), moment, purpose, path)}
 
     def limits_view(self):
         try:
@@ -152,6 +161,7 @@ class UsageLedger:
                 total = dict(self.counts(connection, moment), **limits["total"])
                 purposes = {name: dict(self.counts(connection, moment, name), **limits["purposes"][name])
                             for name in self.purpose_names}
+                paths = {path: self.counts(connection, moment, path=path) for path in PATHS}
                 rows = connection.execute(
                     "SELECT started_at, request_id, purpose, result, duration_ms, usage FROM calls "
                     "ORDER BY id DESC LIMIT ?", (RECENT_ROWS,)).fetchall()
@@ -161,7 +171,8 @@ class UsageLedger:
                    "duration_ms": duration_ms, "usage": None if usage is None else json.loads(usage)}
                   for started_at, request_id, purpose, result, duration_ms, usage in rows]
         return {"now": seoul_text(moment), "day_started_at": day_start(moment).isoformat(timespec="seconds"),
-                "enabled": limits["enabled"], "total": total, "purposes": purposes, "recent": recent}
+                "enabled": limits["enabled"], "total": total, "purposes": purposes, "paths": paths,
+                "recent": recent}
 
     # --- 쓰기 ---
     def admit_call(self, purpose, request_id, moment):
@@ -193,11 +204,11 @@ class UsageLedger:
                     return {"code": "limit_reached", "scope": scope, "window": window, "limit": pair[limit_name]}
         return None
 
-    def finish_call(self, call_id, result, duration_ms, usage):
+    def finish_call(self, call_id, result, duration_ms, usage, path):
         try:
             with self.connect() as connection, connection:
-                connection.execute("UPDATE calls SET result = ?, duration_ms = ?, usage = ? WHERE id = ?",
-                                   (result, duration_ms, None if usage is None else json.dumps(usage), call_id))
+                connection.execute("UPDATE calls SET result = ?, duration_ms = ?, usage = ?, path = ? WHERE id = ?",
+                                   (result, duration_ms, None if usage is None else json.dumps(usage), path, call_id))
         except sqlite3.Error as error:
             raise LedgerUnavailable() from error
 
