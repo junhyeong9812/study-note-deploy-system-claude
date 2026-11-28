@@ -48,7 +48,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 { "now": "…+09:00", "day_started_at": "…T00:00:00+09:00", "enabled": true,
   "total": { "today": 3, "last_hour": 1, "per_day": 30, "per_hour": 10 },
   "purposes": { "chat": { "today": 3, "last_hour": 1, "per_day": 30, "per_hour": 10 } },
-  "paths": { "api": { "today": 2, "last_hour": 1 }, "subscription": { "today": 1, "last_hour": 0 } },
+  "paths": { "api": { "today": 2, "last_hour": 1 }, "subscription": { "today": 1, "last_hour": 0 } },   // API 키가 있을 때만
   "recent": [ { "started_at": "…", "request_id": "…", "purpose": "chat", "result": "succeeded", "duration_ms": 8123, "usage": { … } } ] }
 
 // GET /health
@@ -121,7 +121,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 - 장부: SQLite 파일 하나(`CLAUDE_RUNNER_LEDGER_PATH`, 컨테이너에서는 볼륨의 `/data/claude-runner.sqlite3`) — 표 `calls`(호출마다 한 줄) · `limits`(전체와 용도별의 하루 · 한 시간) · `limit_settings`(켬/끔 · 바꾼 시각 · 사람). 프롬프트 · 답 · 비밀값은 적지 않는다. 표와 처음 상한(전체 · 용도별 모두 하루 30 · 한 시간 10, 켬)은 뜰 때 한 번 만든다 — 이미 있으면 그대로 둔다.
 - 하루는 **서울 자정부터**, 한 시간은 **미끄러지는 60분**(꼭 60분 전의 것은 빠진다). 전체를 먼저, 그다음 용도의 몫을 본다(하루 → 한 시간 차례).
 - 세는 결과: `running` · `succeeded` · `failed` · `timed_out` · `interrupted`(실패 · 시간 초과 · 끊긴 호출도 구독 한도를 쓴다). 목록에만 남고 세지 않는 결과: `limit_reached` · `disabled`. `busy` · `token_missing`(넘겨야 했던 호출 말고) · `claude_unavailable` · 인증 · 본문 거절은 장부에 남지 않는다.
-- 길마다의 수(`paths`): `claude` 를 띄운 줄을 **결과를 낸 길**(`api` · `subscription`)로 센다 — 넘긴 호출은 `subscription` 하나. 세는 결과 · 창은 위와 같다. 길의 칸(`calls.path`)이 없던 앞 판의 장부는 뜰 때 칸을 더하고, 옛 줄은 어느 길로도 세지 않는다.
+- 길마다의 수(`paths` — API 키가 있을 때만 · 키가 없으면 칸이 없다): `claude` 를 띄운 줄을 **결과를 낸 길**(`api` · `subscription`)로 센다 — 넘긴 호출은 `subscription` 하나. 세는 결과 · 창은 위와 같다. 길의 칸(`calls.path`)이 없던 앞 판의 장부는 뜰 때 칸을 더하고, 옛 줄은 어느 길로도 세지 않는다. 뜰 때 더하지 못하면(예: 다른 연결이 잠금을 쥠) 시작 로그 `ledger=unavailable` 이 남고 `GET /usage` 는 503 `ledger_unavailable` 이며, 호출마다 줄을 적기 전에 다시 더해 본다 — 더하면 그때부터 낫고, 더하지 못하면 그 호출은 `claude` 를 부르지 않고 503 `ledger_unavailable`.
 - 세는 창의 위쪽은 지금까지다 — 시계가 뒤로 가 미래 시각이 된 줄은 그 시각이 올 때까지 세지 않는다(`recent` 목록에는 보인다).
 - `claude` 실행 파일(뜰 때 정한 경로)이 없거나 실행할 수 없으면 부르기 전에 503 `claude_unavailable` — 띄우지 못한 것은 호출이 아니라 세지 않는다. 그 확인을 지난 뒤의 띄우기 실패(그 사이에 파일이 사라진 경우 포함)는 500 `internal` 이고 `failed` 로 센다.
 - `claude` 와 주고받는 도중 예기치 않은 예외가 나도 `claude` 의 프로세스 그룹을 끝낸다(500 `internal` · `failed` 로 센다).
@@ -131,7 +131,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 ### 로그
 
-호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal`. 성공에는 없다). 운영자는 분석에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 부른 뒤 장부를 고치지 못하면 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다). API 키가 있으면 `claude` 를 띄운 호출의 줄 끝에 `path=api|subscription`(결과를 낸 길)과, 그 호출에서 넘겼으면 `fallback=api_key_rejected|api_credit_exhausted` 가 붙는다 — 키가 없으면 두 칸 모두 없다. `claude` 의 오류 칸 · 글은 적지 않는다.
+호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal` · `token_missing`(넘겨야 했는데 구독 토큰이 없을 때). 성공에는 없다). 운영자는 분석에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 칸의 차례는 `purpose=` · `result=` · `error=` · `duration_ms=` · 사용량의 수 · `path=` · `fallback=` · `ledger=unfinished` 다(없는 칸은 건너뛴다). API 키가 있으면 `claude` 를 띄운 호출의 줄에 `path=api|subscription`(결과를 낸 길)과, 그 호출에서 넘겼으면 `fallback=api_key_rejected|api_credit_exhausted` 가 붙는다 — 키가 없으면 두 칸 모두 없다. 부른 뒤 장부를 고치지 못하면 줄의 맨 끝에 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다). `claude` 의 오류 칸 · 글은 적지 않는다.
 
 헬스의 상태가 바뀔 때만 그 호출의 `run` 줄 뒤에 한 줄 — 이어지는 실패가 3 에 닿은 호출은 `요청ID:claude-runner:health claude_failing consecutive_failures=3`, 3 이상에서 성공한 호출은 `요청ID:claude-runner:health recovered after=<풀리기 전의 수>`. 4번째 이후의 실패 · 3 에 닿지 않은 채의 성공 · 헬스 요청은 줄을 쓰지 않는다.
 

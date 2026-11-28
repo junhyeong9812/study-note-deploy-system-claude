@@ -78,14 +78,26 @@ class UsageLedger:
         """
         with self.connect() as connection, connection:
             connection.executescript(SCHEMA)
-            # 길의 칸이 생기기 전의 장부 파일 — 칸을 더한다(옛 줄은 NULL 로 남아 길마다의 수에 들지 않는다)
-            if "path" not in [row[1] for row in connection.execute("PRAGMA table_info(calls)")]:
-                connection.execute("ALTER TABLE calls ADD COLUMN path TEXT")
+            self.add_path_column(connection)
             for scope in [TOTAL_SCOPE, *self.purpose_names]:
                 connection.execute("INSERT OR IGNORE INTO limits (scope, per_day, per_hour) VALUES (?, ?, ?)",
                                    (scope, DEFAULT_PER_DAY, DEFAULT_PER_HOUR))
             connection.execute("INSERT OR IGNORE INTO limit_settings (id, enabled) VALUES (1, 1)")
             connection.execute("UPDATE calls SET result = 'interrupted' WHERE result = 'running'")
+
+    def add_path_column(self, connection):
+        """길의 칸이 생기기 전의 장부 파일 — 칸을 더한다(옛 줄은 NULL 로 남아 길마다의 수에 들지 않는다).
+
+        뜰 때(prepare)와 호출마다 줄을 적기 전(admit_call)에 본다 — 뜰 때 잠금 등으로 실패해도 뒤의 호출에서 낫게.
+        다른 프로세스가 그 사이에 먼저 더했으면(duplicate column) 이미 된 것이다.
+        """
+        if "path" in [row[1] for row in connection.execute("PRAGMA table_info(calls)")]:
+            return
+        try:
+            connection.execute("ALTER TABLE calls ADD COLUMN path TEXT")
+        except sqlite3.OperationalError as error:
+            if "duplicate column" not in str(error):
+                raise
 
     # --- 읽기 ---
     def read_limits(self, connection):
@@ -182,6 +194,8 @@ class UsageLedger:
         """
         try:
             with self.connect() as connection:
+                # 더하지 못하면 LedgerUnavailable — 부르지 않는다(끝낼 때 칸이 없어 줄이 running 으로 남지 않게)
+                self.add_path_column(connection)
                 limits = self.read_limits(connection)
                 rejection = self.rejection(connection, limits, purpose, moment)
                 with connection:

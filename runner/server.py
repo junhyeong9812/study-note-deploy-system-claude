@@ -359,9 +359,13 @@ class RunnerHandler(BaseHTTPRequestHandler):
     def get_usage(self):
         self.require_settings_secret()
         try:
-            return 200, {"success": True, "data": self.server.ledger.usage_view(self.server.clock())}
+            data = self.server.ledger.usage_view(self.server.clock())
         except LedgerUnavailable:
             raise Rejection(503, "ledger_unavailable") from None
+        # 키가 없으면 길마다의 수를 내지 않는다(앞 판의 칸 그대로 — 헬스 · 로그와 같게)
+        if not self.server.config.api_key:
+            data.pop("paths", None)
+        return 200, {"success": True, "data": data}
 
     def get_limits(self):
         self.require_settings_secret()

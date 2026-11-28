@@ -90,10 +90,12 @@ def run_claude(claude_path, purpose, prompt, credential_name, credential, deadli
                     end_process_group(process)
             if error_code is not None:
                 return ClaudeResult(result="timed_out" if error_code == "timeout" else "failed", error_code=error_code)
-    # 종료 코드와 상관없이 출력의 칸으로만 판정한다(실측의 꼴은 종료 코드 1)
-    fallback = api_fallback_reason(output) if credential_name == API_KEY_ENVIRONMENT_NAME else None
-    if fallback is not None:
-        return ClaudeResult(result="failed", error_code="claude_failed", fallback=fallback)
+        # 종료 코드와 상관없이 출력의 칸으로만 판정한다(실측의 꼴은 종료 코드 1)
+        fallback = api_fallback_reason(output) if credential_name == API_KEY_ENVIRONMENT_NAME else None
+        if fallback is not None:
+            # 넘긴다 — 둘째 자식을 띄우기 전에 첫 자식이 남긴 프로세스(키를 품은)까지 그룹으로 끝낸다
+            end_process_group(process)
+            return ClaudeResult(result="failed", error_code="claude_failed", fallback=fallback)
     if process.returncode != 0:
         return ClaudeResult(result="failed", error_code="claude_failed")
     return read_output(output, purpose)
