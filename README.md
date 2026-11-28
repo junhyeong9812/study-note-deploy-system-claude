@@ -1,0 +1,173 @@
+# study-note-deploy-system-claude
+
+**Claude 실행 자리** — 용도 이름과 프롬프트를 받아 **도구 없는** `claude -p` 를 한 번 돌리고 답을 돌려주며, 호출마다 사용량을 장부에 적고 상한을 지킨다. 로컬 모델(llm)이 꺼졌을 때 주인의 채팅 질문에 대신 답하는 데(⑪), 그리고 공부 대화 · 채점(⑩) · 문제 분석(⑫)에 쓴다.
+
+```
+backend ──POST /runs (호출용 비밀값)──────────▶ claude-runner :15200 ──표준 입력──▶ claude -p (도구 없음 · 빈 임시 폴더)
+admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
+                                                          └─ /data/claude-runner.sqlite3 (사용량 장부 · 상한)
+```
+
+- 호출하는 쪽은 **용도 이름 + 프롬프트**만 보낸다. `claude` 의 인자(모델 · 출력 꼴 · 시간 상한 · 크기 상한)는 이 서비스가 용도마다 고정한다(`runner/purposes.py`). 본문에 그 밖의 칸이 있으면 거절한다.
+- 동시에 한 건 — 둘째 요청은 기다리지 않고 `429 busy`.
+- 구독 토큰은 이 컨테이너의 환경에만 있고 `claude` 프로세스에게만 넘어간다. 응답 · 로그 · 헬스 · 장부 · 오류 글에 없다.
+- 파이썬 표준 라이브러리만 쓴다.
+
+## API
+
+봉투는 이웃 서비스와 같다: 성공 `{"success": true, "data": …}`, 실패 `{"success": false, "error": {"code": …}}`.
+
+| 메서드 · 경로 | 인증 머리글 | 성공 | 실패(코드) |
+|---|---|---|---|
+| `POST /runs` | `X-Claude-Runner-Secret` | 200 | 401 `unauthorized` · 411 `length_required` · 400/413 `bad_length` · 422 `invalid_body` · `unknown_field`(`detail`: 칸 이름) · `unknown_purpose` · `empty_prompt` · `prompt_too_long` · `unencodable_prompt` · `invalid_request_id` · 429 `busy` · `disabled` · `limit_reached` · 503 `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable` · 502 `claude_failed` · `bad_output` · 504 `timeout` · 500 `internal` |
+| `GET /usage` | `X-Claude-Runner-Settings-Secret` | 200 | 401 · 503 `ledger_unavailable` |
+| `GET /limits` | `X-Claude-Runner-Settings-Secret` | 200 | 401 · 503 `limits_unavailable` |
+| `PUT /limits` | `X-Claude-Runner-Settings-Secret` | 200(바뀐 값) | 401 · 422 `invalid_body` · `unknown_field` · `invalid_limits` · `invalid_changed_by` · 503 `limits_unavailable` |
+| `GET /health` | 없음 | 200 | 503(`status` 가 `ledger_unavailable` · `claude_unavailable` · `token_missing`) — 봉투 없음 |
+
+그 밖의 경로 · 메서드는 404 `not_found`. 검사 순서: 경로 → 인증 → 본문의 길이 · 꼴 → 칸 → 토큰 → `claude` 실행 파일 → 동시 한 건 → 상한 → `claude`.
+아주 깊게 겹친 JSON 본문도 422 `invalid_body`(`POST /runs` · `PUT /limits`).
+
+```jsonc
+// POST /runs — request_id 는 선택(영문자 · 숫자 · . _ - 1~64자, 없으면 실행 자리가 만든다)
+{ "purpose": "chat", "prompt": "…", "request_id": "req-123" }
+// 200
+{ "success": true, "data": { "text": "…", "purpose": "chat", "request_id": "req-123", "duration_ms": 8123,
+  "usage": { "input_tokens": 11, "output_tokens": 22, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 4 },
+  "truncated": false } }
+// 429 상한
+{ "success": false, "error": { "code": "limit_reached", "scope": "total", "window": "hour", "limit": 10 } }
+
+// PUT /limits — 칸 넷 모두 필요. 상한은 0~1000 의 정수, changed_by 는 앞뒤 공백을 뺀 1~200자(줄바꿈 · 탭 없음)
+{ "enabled": true, "total": { "per_day": 30, "per_hour": 10 }, "purposes": { "chat": { "per_day": 30, "per_hour": 10 } },
+  "changed_by": "admin:<계정>" }
+// GET /limits · PUT /limits 의 data — 위 꼴 + "changed_at"(서울 시각) · "changed_by"(처음에는 둘 다 null)
+
+// GET /usage 의 data
+{ "now": "…+09:00", "day_started_at": "…T00:00:00+09:00", "enabled": true,
+  "total": { "today": 3, "last_hour": 1, "per_day": 30, "per_hour": 10 },
+  "purposes": { "chat": { "today": 3, "last_hour": 1, "per_day": 30, "per_hour": 10 } },
+  "recent": [ { "started_at": "…", "request_id": "…", "purpose": "chat", "result": "succeeded", "duration_ms": 8123, "usage": { … } } ] }
+
+// GET /health
+{ "status": "ok", "ledger_readable": true, "ledger_writable": true, "claude_available": true,
+  "token_configured": true, "running": false, "enabled": true }
+```
+
+헬스의 `status` 는 이 차례로 정한다: `ledger_unavailable`(장부를 읽을 수 없거나 쓸 수 없다) → `claude_unavailable`(`claude` 실행 파일이 없거나 실행할 수 없다) → `token_missing` → `ok`. 쓰기는 값이 같은 `UPDATE` 를 실제로 해 본 뒤 되돌려 본다(장부의 내용은 바뀌지 않는다). 헬스는 `claude` 를 띄우지 않고, 도는 호출이나 느린 연결을 기다리지 않는다. `claude` 의 경로는 뜰 때 한 번 절대 경로로 정하고(이름은 `PATH` 에서, 상대 경로는 뜬 자리 기준) 헬스와 `POST /runs` 가 그 한 값을 쓴다.
+
+### 연결
+
+- 요청 하나(머리글 + 본문)를 받는 **전체 기한 15초** — 조금씩 계속 보내는 연결도 기한이 지나면 응답 없이 닫는다. 다 받은 뒤의 `claude` 호출(용도의 시간 상한)은 이 기한에 들지 않는다.
+- 동시에 처리하는 연결은 **출발지 주소마다 8개 · 전체 64개까지** — 넘는 연결은 읽지도 답하지도 않고 바로 닫는다. 한 주소가 자기 몫을 다 써도 다른 주소(배포의 헬스 체크 · backend · 어드민)는 받는다. 끝난 연결의 몫은 어느 갈래로 끝나든 돌아온다.
+- 기한과 두 상한은 설정 `RunnerConfig` 의 `request_deadline_seconds` · `max_connections` · `max_connections_per_client` 이고 환경 변수로는 바꾸지 않는다.
+- 라우트 안의 예기치 않은 예외는 500 `internal` 과 표준 출력 한 줄 `요청ID:claude-runner:internal_error path=<경로> type=<예외 종류>`(요청 ID 를 모르면 `-` · 예외의 글과 traceback 은 싣지 않는다).
+- 응답을 받기 전에 클라이언트가 끊으면 표준 출력에 `요청ID:claude-runner:client_disconnected` 한 줄(요청 ID 를 모르면 `-`) — 표준 오류에 traceback 을 쓰지 않는다.
+
+### 용도 표
+
+| 용도 | 모델 | 시간 상한 | 프롬프트 상한 | 답의 상한 | 출력 꼴 |
+|---|---|---|---|---|---|
+| `chat` | `sonnet` | 120초 | 60,000자 | 20,000자 | `json` |
+
+- 프롬프트가 상한을 넘으면 자르지 않고 422. 답이 상한을 넘으면 자르고 `truncated: true`.
+- `json`: `claude` 의 출력 `{"type": "result", "is_error": …, "result": "…", "usage": {…}}` 에서 `result` 가 답이고, `usage` 의 네 수(정수가 아니면 `null`, 칸이 없으면 `usage: null`)를 장부에 적는다. 깨졌거나 `result` 가 글이 아니면 502 `bad_output`, `is_error` 가 거짓이 아니면 502 `claude_failed` — 답을 꾸며 내지 않는다. 표준 출력은 읽는 동안 재서 1MiB 를 **넘는 순간** `claude` 의 프로세스 그룹을 끝내고 502 `bad_output`(꼭 1MiB 는 받는다 · 그 호출은 `failed` 로 센다).
+- `text`: 표준 출력 전체가 답이고 `usage` 는 `null`.
+- 용도를 더하는 것은 이 표(`runner/purposes.py`)와 상한(`PUT /limits` 의 `purposes` 에 그 이름)을 함께 바꾸는 일이다. 새 용도의 상한은 다음에 뜰 때 기본값으로 생긴다.
+
+### 사용량과 상한
+
+- 장부: SQLite 파일 하나(`CLAUDE_RUNNER_LEDGER_PATH`, 컨테이너에서는 볼륨의 `/data/claude-runner.sqlite3`) — 표 `calls`(호출마다 한 줄) · `limits`(전체와 용도별의 하루 · 한 시간) · `limit_settings`(켬/끔 · 바꾼 시각 · 사람). 프롬프트 · 답 · 비밀값은 적지 않는다. 표와 처음 상한(전체 · 용도별 모두 하루 30 · 한 시간 10, 켬)은 뜰 때 한 번 만든다 — 이미 있으면 그대로 둔다.
+- 하루는 **서울 자정부터**, 한 시간은 **미끄러지는 60분**(꼭 60분 전의 것은 빠진다). 전체를 먼저, 그다음 용도의 몫을 본다(하루 → 한 시간 차례).
+- 세는 결과: `running` · `succeeded` · `failed` · `timed_out` · `interrupted`(실패 · 시간 초과 · 끊긴 호출도 구독 한도를 쓴다). 목록에만 남고 세지 않는 결과: `limit_reached` · `disabled`. `busy` · `token_missing` · `claude_unavailable` · 인증 · 본문 거절은 장부에 남지 않는다.
+- 세는 창의 위쪽은 지금까지다 — 시계가 뒤로 가 미래 시각이 된 줄은 그 시각이 올 때까지 세지 않는다(`recent` 목록에는 보인다).
+- `claude` 실행 파일(뜰 때 정한 경로)이 없거나 실행할 수 없으면 부르기 전에 503 `claude_unavailable` — 띄우지 못한 것은 호출이 아니라 세지 않는다. 그 확인을 지난 뒤의 띄우기 실패(그 사이에 파일이 사라진 경우 포함)는 500 `internal` 이고 `failed` 로 센다.
+- `claude` 와 주고받는 도중 예기치 않은 예외가 나도 `claude` 의 프로세스 그룹을 끝낸다(500 `internal` · `failed` 로 센다).
+- 상한을 읽지 못하면 503 `limits_unavailable`, 장부에 적지 못하면 503 `ledger_unavailable` — 어느 쪽이든 `claude` 를 부르지 않는다. `claude` 를 부르기 **전에** `running` 줄을 적고 끝나면 결과로 고친다.
+- 상한 · 켬/끔은 어드민이 `PUT /limits` 로 바꾼다. 바꾼 값은 다시 떠도 남고, 다음 요청부터 바로 적용된다.
+- **다시 뜰 때**: 장부에 남은 `running` 줄(앞서 죽은 서버의 것)을 `interrupted` 로 고치고(그대로 센다), 임시 폴더 뿌리(`tempfile.gettempdir()`) 바로 아래의 `claude-runner-*` 폴더(죽은 호출의 작업 폴더)를 지운다.
+
+### 로그
+
+호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 부른 뒤 장부를 고치지 못하면 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다).
+
+## 환경 변수
+
+| 이름 | 기본 | 뜻 |
+|---|---|---|
+| `CLAUDE_RUNNER_SECRET` | (빈 글자) | 호출용 비밀값. 비우면 `POST /runs` 를 전부 401 |
+| `CLAUDE_RUNNER_SETTINGS_SECRET` | (빈 글자) | 설정용 비밀값. 비우거나 호출용과 같으면 설정 경로를 전부 401 |
+| `CLAUDE_CODE_OAUTH_TOKEN` | (빈 글자) | 구독 토큰. 비우면 헬스 503 · 호출 503 `token_missing` |
+| `CLAUDE_RUNNER_LEDGER_PATH` | `/data/claude-runner.sqlite3` | 장부 파일 |
+| `CLAUDE_RUNNER_CLAUDE_PATH` | `claude` | `claude` 실행 파일 |
+| `CLAUDE_RUNNER_HOST` | `0.0.0.0` | 서버가 듣는 주소(컨테이너 안) |
+| `CLAUDE_RUNNER_PORT` | `15200` | 서버가 듣는 포트 — `0` 이면 빈 포트(시작 로그 `-:claude-runner:startup listening port=<실제 포트>`) |
+| `CLAUDE_RUNNER_USER_ID` · `CLAUDE_RUNNER_GROUP_ID` | `10001` | root 로 뜬 서버가 내려갈 uid · gid — 0 · 음수 · 정수가 아닌 값이면 뜨지 않는다 |
+| `BIND_ADDR` | — | compose 만 읽는다 — 포트 15200 을 열 LAN 주소 |
+
+## 실행 · 배포
+
+**토큰은 사용자가 서버의 `.env` 에 직접 둔다** — `claude setup-token` 으로 만든 구독 토큰을 `CLAUDE_CODE_OAUTH_TOKEN=` 에. 저장소 · 문서 · 로그 · 다른 서비스의 설정에 적지 않는다.
+
+```bash
+cp .env.example .env   # 서버에서 값을 채운다(BIND_ADDR · 비밀값 둘 · 토큰)
+docker compose up -d --build
+curl -s http://<BIND_ADDR>:15200/health   # {"status": "ok", …}
+```
+
+- 헬스는 토큰이 없으면 503 이다 — **첫 배포 전에 토큰이 서버의 `.env` 에 있어야 한다**(ci-cd 의 배포는 헬스가 200 이어야 성공이다).
+- 배포는 ci-cd 가 한다(`.github/workflows/deploy.yml` — main 에 push 하면 접수): `docker build --target test` 로 테스트를 돌린 뒤 `IMAGE_TAG=<sha> docker compose up -d --no-build --no-deps claude-runner` → 헬스. 한 컨테이너라 교체하는 몇 초 동안은 답하지 않는다(무중단 배포 아님 — 장부가 파일 하나이고 동시에 한 건이라 두 자리로 띄우지 않는다).
+- 장부는 이름 있는 볼륨 `claude-runner-data` 에 있다.
+- compose 의 `init: true` — 1번 프로세스가 init 이라 고아가 된 프로세스를 거두고 정지 신호를 서버에 전한다(`docker stop` 이 10초를 기다리지 않는다).
+
+### 권한의 흐름 — root 로 떠서 서버가 스스로 내려간다
+
+이미지에는 `USER` 가 없다 — 컨테이너와 1번 프로세스(init)는 **root** 다. init 을 일반 사용자로 돌리면 그 init 이 컨테이너의 전체 환경(비밀값 둘 · 토큰)을 쥔 채 `claude` 와 같은 사용자가 되어, `claude` 가 `/proc/1/environ` 에서 그것을 읽는다(실행으로 재현했다). 그래서 서버(`python -m runner`)가 뜨자마자 이 차례로 간다:
+
+1. 환경에서 설정을 읽는다.
+2. 장부 폴더를 만들고(없으면) 그 폴더와 있는 장부 파일(`-wal` · `-shm` · `-journal` 포함)의 소유를 내려갈 사용자로 맞춘다 — root 소유로 붙은 볼륨도 쓸 수 있게. 장부 폴더의 경로에 심볼릭 링크가 있으면(실제 경로가 설정한 경로와 다르면) 링크 너머의 것을 내주지 않도록 아무것도 바꾸지 않는다. 맞추지 못하면(링크 포함) 시작 로그 `ledger_owner=unchanged` 한 줄을 내고 뜬다(쓸 수 없으면 헬스가 503).
+3. **일반 사용자(`runner`, uid · gid 10001)로 내려간다** — `setgroups([])` → `setgid` → `setuid`(되돌릴 수 없다). 끝난 뒤에도 root 면, 또는 어느 단계든 실패하면 **뜨지 않는다**(포트를 열지 않는다). `HOME` 은 그 사용자의 홈(`/home/runner`)으로 바꾼다 — `claude` 가 넘겨받는다. passwd 에 없는 uid 이거나 홈에 쓸 수 없으면 임시 폴더 뿌리 안에 새로 만든 `claude-home-*` 폴더(0700 · 내려간 사용자의 것 — 다시 뜰 때의 정리가 지우는 `claude-runner-*` 와 다른 이름)를 쓴다.
+4. 자기를 **덤프 불가**로 둔다(`prctl(PR_SET_DUMPABLE, 0)`) — 같은 사용자로 도는 `claude` 가 `/proc/<서버>/environ` 을 읽지 못한다(`claude` 는 자기 환경만 읽는다). 걸지 못하면(리눅스가 아님) 뜨되 시작 로그 `-:claude-runner:startup dumpable=unchanged` 한 줄.
+5. 그제야 포트를 연다.
+
+결과: init 은 root 라 `runner` 가 못 읽고, 서버는 덤프 불가라 못 읽는다 — 컨테이너 안에서 `claude` 가 읽을 수 있는 다른 프로세스의 환경은 0 이다. root 가 아닌 채로 띄우면(테스트 · 개발) 2 · 3 은 아무것도 하지 않는다.
+
+이것은 단위 테스트가 볼 수 없어 **이미지 검사**로 확인한다(실제 `claude` · 실제 토큰을 쓰지 않는다):
+
+```bash
+bash scripts/container-check.sh            # 이 저장소로 이미지를 빌드해 검사하고 자기 것만 지운다
+bash scripts/container-check.sh <이미지>    # 주어진 이미지를 검사한다(그 이미지는 지우지 않는다)
+```
+
+가짜 값의 환경 · 가짜 `claude` 로 `--init` 컨테이너를 띄우고 `POST /runs` 를 한 번 불러, 일곱 가지를 본다: 가짜 `claude` 가 자기 것 말고 읽을 수 있는 environ 0 · 서버의 uid 가 0 아님 · 1번이 root 소유의 init · `/health` 200 · root 소유 `/data`(tmpfs)에서도 장부를 쓴다 · 좀비 0 · `docker stop` 3초 안.
+- `claude` 는 공식 npm 꾸러미 `@anthropic-ai/claude-code` 의 **고정한 판**(Dockerfile 의 `CLAUDE_CODE_VERSION`)을 설치한다.
+- 테스트: `python3 -m unittest`(가짜 `claude` 로 돈다 — 실제 `claude` 를 부르지 않는다). 이미지의 test 단계는 일반 사용자(`runner`)로 돈다.
+
+## 도구 없음
+
+`claude` 는 이 고정 인자로 돈다: `-p --output-format <용도> --model <용도> --tools "" --strict-mcp-config --restricted --no-session-persistence --disable-slash-commands --safe-mode`. 옮겨 온 판(`tools/claude-bridge`)이 실제 `claude` 로 잰 방어를 하나도 빼지 않았다.
+
+- 프롬프트는 **표준 입력**으로만 준다 — 인자로 주면 `-` 로 시작하는 글이 옵션으로 읽힌다.
+- 프롬프트 앞에 **고정 머리말**(`runner/claude_process.py` 의 `PROMPT_LEAD`)을 붙인다 — 프롬프트의 첫 글자(`!` `/` `-` `#` `@`)가 입력의 첫 글자가 되지 않게. 프롬프트 글 자체는 바꾸지 않는다. 머리말의 문장은 **차단의 겹이 아니다**(글로 뒤집힐 수 있다) — 막는 것은 인자와 환경이다. 실측에 쓴 문장 그대로라 바꾸면 다시 잰다.
+- `--tools ""` 는 내장 도구를, `--strict-mcp-config` 는 MCP 를 비운다. `--restricted` 는 사용자 · 프로젝트 · 로컬 설정 파일을 무시하고 작업 폴더 밖의 `@` 첨부를 막는다. `--no-session-persistence` 는 세션 기록을 남기지 않는다. `--disable-slash-commands` 는 `/` 로 시작하는 글을 명령으로 다루지 않는다. `--safe-mode` 는 지시 파일 · 스킬 · 플러그인 · 훅을 끈다.
+- `claude` 의 환경은 **허용 목록만**: `PATH` · `HOME` · `LANG` · `LC_ALL`(있으면) + 설정의 토큰(`CLAUDE_CODE_OAUTH_TOKEN`) + `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`(`@경로` 첨부를 끈다). 실행 자리의 비밀값 · `ANTHROPIC_API_KEY` · `ANTHROPIC_BASE_URL` · `CLAUDE_CONFIG_DIR` 같은 이름은 넘기지 않는다.
+- 요청마다 새로 만든 **빈 임시 폴더**에서 돌고 끝나면 지운다(지우기의 실패는 응답을 바꾸지 않는다).
+- UTF-8 로 바꿀 수 없는 프롬프트(짝 없는 대리쌍)는 띄우기 전에 422.
+- 시간 상한을 넘으면 `claude` 의 **프로세스 그룹**(그것이 띄운 자식 포함)을 끝내고 504. `claude` 의 표준 오류는 버린다(응답 · 로그에 싣지 않는다).
+
+## 알려진 한계
+
+- **실제 `claude` 로 아직 재지 않은 것**(사용자의 토큰이 필요하다): 토큰의 환경 변수 이름(`CLAUDE_CODE_OAUTH_TOKEN`)으로 컨테이너 안에서 로그인되는가 · `--model sonnet` · `--output-format json` 의 `usage` 칸 · 한도에 닿았을 때와 토큰이 만료됐을 때의 출력. 그 전까지의 계약은 가짜 `claude`(`tests/fake_claude.py`)로 고정했다. 도구 없음의 실측은 `tools/claude-bridge` 에서 같은 판(2.1.331)으로 PC 에서 한 것이다 — 컨테이너 안에서 다시 잰다.
+- 관리(조직) 정책 설정과 관리 플러그인의 훅은 `--safe-mode` · `--restricted` 로 꺼지지 않는다(도움말). 이 컨테이너에는 둘 다 없다.
+- 도구가 없는 모델은 파일 읽기 · 명령 실행을 요구하는 질문에 지어낸 내용을 답할 수 있다(옛 통로에서 관찰).
+- 옛 통로에서 가끔 `claude` 가 끝나지 않아 시간 초과가 났다(원인 미확인). 이 서비스는 그 경우 120초 뒤 504 를 주고 자리를 놓는다 — 그 호출도 센다.
+- 컨테이너를 멈추면(배포 포함) 도는 중인 호출은 끊긴다. 그 줄은 다시 뜰 때 `interrupted` 로 고쳐 계속 센다.
+- `claude` 는 서버와 같은 사용자로 돈다 — 덤프 불가로 서버의 환경은 막지만, 도구 차단이 풀리면 장부 파일은 쓸 수 있다(다른 사용자로 띄우는 것은 다음 후보).
+- 장부의 보관 정책이 없다 — 거절된 줄도 계속 쌓인다.
+- 연결 상한은 출발지 주소로 센다 — 같은 주소(같은 NAT · 프록시 뒤)의 클라이언트들은 8개를 나눠 쓴다. 여러 주소를 가진 클라이언트는 전체 상한(64)까지 채울 수 있다.
+- **주소마다의 상한 8 은 같은 호스트의 호출자를 가르지 못한다** — 호스트 포트(compose 의 `ports`)로 들어온 연결은 도커의 포트 중계 때문에 모두 게이트웨이 주소 하나로 보인다. backend · 어드민이 호스트 포트로 부르면 한 몫(8)을 나눠 쓴다. 같은 도커 네트워크에 붙여 컨테이너 이름으로 부르면 각자의 주소로 보인다 — 어느 쪽으로 부를지는 호출하는 쪽의 조각에서 정한다.
+- 사전 검사(있고 실행할 수 있음)를 지난 뒤 띄우기에 실패한 호출(예: 해석기가 없는 실행 파일)은 500 `internal` · `failed` 로 센다 — 실제로 띄웠는지 알 수 없을 때 세는 쪽이 닫힌 쪽이다. 로그는 `요청ID:claude-runner:internal_error path=/runs type=<예외 종류>` 한 줄.
+- 장부 폴더의 경로에 심볼릭 링크가 있으면 뜰 때 소유를 맞추지 않는다 — 그 폴더를 runner 가 쓸 수 없으면 헬스가 503 이다.
+- 헬스의 쓰기 확인은 되돌리는 트랜잭션이라 디스크가 찬 것은 실제 호출에서야 드러날 수 있다.
+- 사용량은 호출 한 번이 끝난 뒤의 수다 — 구독 자체의 남은 한도는 알 수 없다.
+- 장부 파일이 깨졌거나 읽기 · 쓰기를 할 수 없으면 서비스는 뜨지만 헬스가 503 `ledger_unavailable` 이고 모든 호출이 503 이다(닫힌 쪽). 파일을 고치거나 치운 뒤 다시 띄워야 한다(표는 뜰 때만 만든다).
