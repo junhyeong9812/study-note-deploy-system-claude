@@ -3,7 +3,9 @@
 실제 claude 를 부르지 않는다. 테스트가 이 파일을 임시 폴더로 복사하면서 첫 줄(해석기)과 CONFIG_PATH 줄을 채운다.
 제어 파일(JSON)의 `api` · `subscription` 칸이 그 길의 자식이 할 일을 정한다(없으면 성공):
   {"stdout": 표준 출력에 낼 글, "exit": 종료 코드, "stderr": 표준 오류에 낼 글, "sleep": 초,
-   "block": 풀림 파일이 생길 때까지 멈춤, "huge": 낼 바이트 수}
+   "block": 풀림 파일이 생길 때까지 멈춤, "huge": 낼 바이트 수,
+   "grandchild": 초 — 같은 프로세스 그룹에 그만큼 사는 손자를 남긴다(표준 입출력은 쥐지 않는다 · pid 는 grandchild_path)}
+기록의 `grandchild_alive_at_start` 는 이 자식이 뜬 때 앞서 남은 손자(grandchild_path)가 살아 있었는가다.
 글 안의 `{KEY}` · `{TOKEN}` 은 그 자식의 환경에 든 실제 값으로 바뀐다(나쁜 자식이 자격을 되뱉는 흉내).
 환경 변수의 값은 기록하지 않는다 — 이름 · 해시 · 어느 이름에 키/토큰의 값이 들었는지만.
 """
@@ -87,6 +89,18 @@ def names_holding(value):
     return sorted(name for name, environment_value in os.environ.items() if value and value in environment_value)
 
 
+def grandchild_alive():
+    # 앞서 뜬 자식이 남긴 손자가 아직 사는가 — 끝났거나 거두기만 남은(Z) 것은 살아 있지 않다
+    try:
+        with open(CONFIG["grandchild_path"], encoding="utf-8") as grandchild_file:
+            grandchild_id = int(grandchild_file.read())
+        with open(f"/proc/{grandchild_id}/stat", encoding="utf-8") as stat_file:
+            return stat_file.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, ValueError):
+        return False
+
+
+grandchild_alive_at_start = grandchild_alive()
 standard_input = read_standard_input()
 entry = {
     "pid": os.getpid(),
@@ -105,6 +119,7 @@ entry = {
     "stdin_sha256": None if standard_input is None else hashlib.sha256(standard_input).hexdigest(),
     "file_mentions_setting": os.environ.get("CLAUDE_CODE_DISABLE_FILE_MENTIONS"),
     "running_at_start": running_at_start,
+    "grandchild_alive_at_start": grandchild_alive_at_start,
 }
 with open(CONFIG["record_path"], "a", encoding="utf-8") as record_file:
     record_file.write(json.dumps(entry) + "\n")
@@ -121,6 +136,13 @@ def success_document():
                       ensure_ascii=False)
 
 
+if behaviour.get("grandchild"):
+    import subprocess  # noqa: E402
+    grandchild = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({behaviour['grandchild']})"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  close_fds=True)
+    with open(CONFIG["grandchild_path"], "w", encoding="utf-8") as grandchild_file:
+        grandchild_file.write(str(grandchild.pid))
 if behaviour.get("block"):
     deadline = time.time() + 10
     while not os.path.exists(CONFIG["release_path"]) and time.time() < deadline:

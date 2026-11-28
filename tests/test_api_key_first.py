@@ -14,26 +14,33 @@
 - 로그: 호출 한 건에 run 줄 하나. 키가 있으면 claude 를 띄운 호출의 줄에 `path=api|subscription`(결과를 낸 자식의 길) ·
   그 호출에서 넘겼으면 `fallback=api_key_rejected|api_credit_exhausted`. 키가 없으면 두 칸 모두 없다(앞 판의 줄 그대로).
 - 장부: `GET /usage` 의 `paths` = {"api": {"today", "last_hour"}, "subscription": {"today", "last_hour"}} — 세는 결과의 줄을
-  결과를 낸 길로 센다(넘긴 호출은 subscription 하나). 최근 목록(`recent`)의 칸은 그대로.
+  결과를 낸 길로 센다(넘긴 호출은 subscription 하나). 최근 목록(`recent`)의 칸은 그대로. 키가 없으면 `paths` 칸이 없다.
 - 헬스: 키가 있으면 `api_path`("active" | "cooling") · `api_cooling_seconds`(정수 — active 면 0, cooling 이면 남은 초의 올림)를
   더한다. 키가 없으면 칸이 없다(= "키 없음" · 앞 판의 칸 그대로). 식히는 중이어도 status 는 바뀌지 않는다.
 - 상한 · 장부의 건수: 넘긴 호출은 한 번. 이어지는 실패: 넘긴 뒤 구독의 길이 성공하면 0, 실패하면 +1(한 번).
 - 키는 있고 구독 토큰이 없으면: API 의 길은 돈다 · 넘겨야 할 때 둘째 자식을 띄우지 않고 503 token_missing.
 """
+import contextlib
 import hashlib
 import http.client
 import json
 import os
 import re
+import signal
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from unittest import mock
 
+from runner import server as runner_server
 from runner.config import RunnerConfig
+from runner.usage_ledger import UsageLedger
 from tests.runner_test_case import (
     CALL_SECRET_HEADER, EXPECTED_CHAT_ARGUMENTS, FAKE_USAGE, TEST_CALL_SECRET, TEST_SETTINGS_SECRET, TEST_TOKEN,
     TESTS_DIRECTORY, TOKEN_ENVIRONMENT_NAME, RunnerTestCase, analysis_purpose_for_tests, chat_purpose_for_tests,
+    process_state,
 )
 
 TEST_API_KEY = "fake-api-key-KEYMARKER-7a3c"
@@ -133,6 +140,7 @@ class ApiKeyTestCase(RunnerTestCase):
             json.dump({
                 "record_path": self.record_path, "control_path": self.control_path,
                 "release_path": self.release_path, "started_path": self.started_path,
+                "grandchild_path": self.grandchild_path,
                 "running_lock_path": os.path.join(self.work_root, "running.lock"),
                 "running_count_path": os.path.join(self.work_root, "running.count"),
                 "call_secret": TEST_CALL_SECRET, "settings_secret": TEST_SETTINGS_SECRET,
@@ -766,3 +774,164 @@ class ConcurrencyWithFallbackTest(ApiKeyTestCase):
             else:
                 self.assertTrue(1 <= payload["api_cooling_seconds"] <= COOLDOWN_SECONDS, payload)
         self.assertEqual(self.usage()["total"]["today"], 4)
+
+
+# ---------------------------------------------------------------- 10. 리뷰 반영 — 넘김의 정리 · 기한 · 키 없는 /usage · 장부의 칸
+class FallbackCleanupTest(ApiKeyTestCase):
+    def grandchild_id(self):
+        with open(self.grandchild_path, encoding="utf-8") as grandchild_file:
+            return int(grandchild_file.read())
+
+    def end_grandchild_if_left(self):
+        # 이 테스트의 가짜가 남긴 손자만 — 그 pid 로
+        if os.path.exists(self.grandchild_path):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(self.grandchild_id(), signal.SIGKILL)
+
+    def test_first_child_group_is_ended_before_the_subscription_child_starts(self):
+        # 첫 자식이 키를 품은 손자를 남기고 401 로 정상 종료해도, 둘째 자식이 뜰 때 그 손자는 없다
+        self.addCleanup(self.end_grandchild_if_left)
+        self.set_paths(api={"stdout": api_error_output(401), "exit": 1, "grandchild": 20})
+        status, payload = self.run_claude(request_id="group-cleanup")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self.paths_started(), ["api", "subscription"])
+        self.assertFalse(self.records()[1]["grandchild_alive_at_start"],
+                         "둘째(구독) 자식이 뜰 때 첫 자식이 남긴 손자(키를 품은)가 살아 있었다")
+        self.assertIn(process_state(self.grandchild_id()), (None, "Z"), "넘긴 뒤에도 첫 자식의 손자가 살아 있다")
+
+
+class WholeCallDeadlineTest(ApiKeyTestCase):
+    """시간 상한은 호출 전체에 — 넘긴 둘째 자식은 첫 자식이 쓰고 남은 시간만 받는다(chat 의 상한은 2초)."""
+
+    def test_subscription_child_gets_only_the_remaining_time(self):
+        self.set_paths(api={"stdout": api_error_output(401), "exit": 1, "sleep": 1.4}, subscription={"sleep": 1.5})
+        started = time.monotonic()
+        self.assert_error(self.run_claude(request_id="whole-deadline"), 504, "timeout")
+        elapsed = time.monotonic() - started
+        self.assertEqual(self.paths_started(), ["api", "subscription"])
+        self.assertLess(elapsed, 2.8, f"호출 전체의 상한(2초)을 넘겨 기다렸다: {elapsed:.2f}초")
+
+    def test_no_time_left_after_the_first_child_means_timeout_without_a_second_child(self):
+        real_run_claude = runner_server.run_claude
+        started_paths = []
+
+        def run_then_use_up_the_time(claude_path, purpose, prompt, credential_name, credential, deadline,
+                                     schema_argument=True):
+            started_paths.append(credential_name)
+            result = real_run_claude(claude_path, purpose, prompt, credential_name, credential, deadline,
+                                     schema_argument)
+            if credential_name == API_KEY_NAME:
+                time.sleep(max(0.0, deadline - time.monotonic()) + 0.05)     # 첫 자식이 기한을 다 쓴 꼴
+            return result
+
+        self.reject_api_key()
+        with mock.patch.object(runner_server, "run_claude", run_then_use_up_the_time):
+            self.assert_error(self.run_claude(request_id="no-time-left"), 504, "timeout")
+        self.assertEqual(started_paths, [API_KEY_NAME], "남은 시간이 없는데 둘째 자식을 띄웠다")
+
+
+class KeylessUsageTest(ApiKeyTestCase):
+    api_key = ""
+
+    def test_usage_has_no_paths_without_a_key(self):
+        self.run_claude(request_id="keyless-usage")
+        self.assertEqual(set(self.usage()), {"now", "day_started_at", "enabled", "total", "purposes", "recent"},
+                         "키가 없는데 /usage 의 칸이 앞 판과 다르다")
+
+    def test_usage_has_paths_with_a_key(self):
+        self.restart_server(api_key=TEST_API_KEY)
+        self.run_claude(request_id="keyed-usage")
+        self.assertEqual(self.usage()["paths"]["api"]["today"], 1)
+
+
+OLD_LEDGER_SCHEMA = """
+CREATE TABLE calls (id INTEGER PRIMARY KEY, started_epoch REAL NOT NULL, started_at TEXT NOT NULL,
+    request_id TEXT NOT NULL, purpose TEXT NOT NULL, result TEXT NOT NULL, duration_ms INTEGER NOT NULL, usage TEXT);
+CREATE INDEX calls_by_time ON calls (started_epoch);
+CREATE TABLE limits (scope TEXT PRIMARY KEY, per_day INTEGER NOT NULL, per_hour INTEGER NOT NULL);
+CREATE TABLE limit_settings (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL,
+    changed_at TEXT, changed_by TEXT);
+INSERT INTO limits VALUES ('total', 1000, 1000), ('chat', 1000, 1000);
+INSERT INTO limit_settings (id, enabled) VALUES (1, 1);
+"""
+
+
+class RacingConnection:
+    """칸을 확인한 바로 뒤에 다른 프로세스(다른 연결)가 같은 칸을 더하는 꼴 — 확인의 결과는 더하기 전의 것."""
+
+    def __init__(self, connection, ledger_path):
+        self.connection, self.ledger_path = connection, ledger_path
+
+    def execute(self, statement, *arguments):
+        cursor = self.connection.execute(statement, *arguments)
+        if statement.startswith("PRAGMA table_info(calls)"):
+            rows = cursor.fetchall()
+            other = sqlite3.connect(self.ledger_path)
+            try:
+                other.execute("ALTER TABLE calls ADD COLUMN path TEXT")
+            finally:
+                other.close()
+            return iter(rows)
+        return cursor
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+    def __enter__(self):
+        self.connection.__enter__()
+        return self
+
+    def __exit__(self, *details):
+        return self.connection.__exit__(*details)
+
+
+class OldLedgerPathColumnTest(ApiKeyTestCase):
+    """길의 칸(calls.path)이 없는 앞 판의 장부 — 뜰 때 칸 더하기가 실패해도 뒤의 호출에서 다시 더해 낫는다."""
+    raise_limits_in_setup = False
+
+    def make_old_ledger(self):
+        os.remove(self.ledger_path)
+        connection = sqlite3.connect(self.ledger_path)
+        try:
+            connection.executescript(OLD_LEDGER_SCHEMA)
+            connection.commit()
+        finally:
+            connection.close()
+
+    def columns(self):
+        connection = sqlite3.connect(self.ledger_path)
+        try:
+            return [row[1] for row in connection.execute("PRAGMA table_info(calls)")]
+        finally:
+            connection.close()
+
+    def test_failed_startup_migration_heals_on_the_next_call(self):
+        self.http_server.stopped_by_test = True
+        self.stop_server()
+        self.make_old_ledger()
+        with self.captured_output() as (startup_output, _):
+            # 뜰 때 다른 연결이 쓰기 잠금을 쥔 꼴 — prepare 가 잠금으로 실패한다
+            with mock.patch.object(UsageLedger, "prepare", side_effect=sqlite3.OperationalError("database is locked")):
+                self.start_server()
+        self.assertIn("startup ledger=unavailable", startup_output.getvalue(), "칸을 더하지 못한 시작이 조용하다")
+        self.assert_error(self.settings_request("GET", "/usage"), 503, "ledger_unavailable")
+        (status, payload), line, _ = self.run_and_capture("heal-1")
+        self.assertEqual(status, 200, payload)
+        self.assertNotIn("ledger=unfinished", line, "칸이 없어 장부의 줄을 끝내지 못했다")
+        self.assertIn("path", self.columns())
+        usage = self.usage()
+        self.assertEqual([(row["request_id"], row["result"]) for row in usage["recent"]], [("heal-1", "succeeded")])
+        self.assertEqual(usage["paths"]["api"]["today"], 1)
+
+    def test_column_added_by_another_process_at_the_same_time_is_not_a_failure(self):
+        self.http_server.stopped_by_test = True
+        self.stop_server()
+        self.make_old_ledger()
+        ledger = UsageLedger(self.ledger_path, ["chat"])
+
+        def racing_connect():
+            return contextlib.closing(RacingConnection(sqlite3.connect(self.ledger_path, timeout=5), self.ledger_path))
+
+        with mock.patch.object(ledger, "connect", racing_connect):
+            ledger.prepare()
+        self.assertEqual(self.columns().count("path"), 1)
