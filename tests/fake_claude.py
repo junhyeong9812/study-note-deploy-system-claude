@@ -239,6 +239,12 @@ elif mode in ("output_at_limit", "output_over_limit"):
     size = OUTPUT_LIMIT_BYTES + (1 if mode == "output_over_limit" else 0)
     sys.stdout.flush()
     sys.stdout.buffer.write(document_bytes + b" " * (size - len(document_bytes)))
+elif mode == "raw_output":
+    # 테스트가 준비한 표준 출력 그대로(바이트) — 분석의 답 꼴을 하나하나 흉내 낸다
+    with open(CONFIG["raw_output_path"], "rb") as raw_file:
+        raw_output = raw_file.read()
+    sys.stdout.flush()
+    sys.stdout.buffer.write(raw_output)
 elif mode == "badbytes":
     sys.stdout.flush()
     sys.stdout.buffer.write(b"\xff\xfe\xfa\n")

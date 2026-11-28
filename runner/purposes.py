@@ -4,6 +4,8 @@
 """
 from dataclasses import dataclass
 
+from runner.analysis_answer import ANALYSIS_ANSWER_SCHEMA
+
 
 @dataclass(frozen=True)
 class Purpose:
@@ -13,9 +15,15 @@ class Purpose:
     max_prompt_characters: int
     max_answer_characters: int
     output_format: str          # "json" | "text"
+    # 답의 꼴(스키마) — 있으면 claude 에 --json-schema 로 주고(설정으로 끌 수 있다) 돌아온 답을 검증해 돌려준다
+    answer_schema: dict = None
 
 
 PURPOSES: dict = {
     "chat": Purpose(name="chat", model="sonnet", timeout_seconds=120,
                     max_prompt_characters=60_000, max_answer_characters=20_000, output_format="json"),
+    # 문제의 근거 묶음(48KB 까지)을 받아 정해진 꼴의 분석을 낸다 — 답의 칸마다의 상한은 스키마가 정한다
+    "analysis": Purpose(name="analysis", model="sonnet", timeout_seconds=240,
+                        max_prompt_characters=60_000, max_answer_characters=20_000, output_format="json",
+                        answer_schema=ANALYSIS_ANSWER_SCHEMA),
 }

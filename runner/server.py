@@ -33,7 +33,7 @@ LIMITS_FIELDS = {"enabled", "total", "purposes", "changed_by"}
 LIMIT_PAIR_KEYS = {"per_day", "per_hour"}
 MAX_LIMIT = 1000
 MAX_CHANGED_BY_CHARACTERS = 200
-FAILURE_STATUS = {"claude_failed": 502, "bad_output": 502, "timeout": 504, "internal": 500}
+FAILURE_STATUS = {"claude_failed": 502, "bad_output": 502, "invalid_answer": 502, "timeout": 504, "internal": 500}
 
 
 class Rejection(Exception):
@@ -51,9 +51,11 @@ def failure(code, **details):
     return {"success": False, "error": {"code": code, **details}}
 
 
-def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note=None):
-    # 프롬프트 · 답 · 오류 글은 적지 않는다 — 요청 ID · 용도 · 결과 · 걸린 시간 · 사용량의 수만
+def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note=None, error_code=None):
+    # 프롬프트 · 답 · 오류 글은 적지 않는다 — 요청 ID · 용도 · 결과 · 실패의 코드(고정 낱말) · 걸린 시간 · 사용량의 수만
     fields = [f"purpose={purpose_name}", f"result={result}"]
+    if error_code is not None:
+        fields.append(f"error={error_code}")
     if duration_ms is not None:
         fields.append(f"duration_ms={duration_ms}")
     if usage is not None:
@@ -175,7 +177,12 @@ class RunnerHandler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = handle_request
 
     def send_json(self, status, document):
-        data = json.dumps(document, ensure_ascii=False).encode("utf-8")
+        try:
+            data = json.dumps(document, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            # 마지막 방어선 — 직렬화하지 못하는 문서(UnicodeEncodeError 는 ValueError)여도 연결을 끊지 않고 답한다
+            log_internal_error(self.request_id, self.path, error)
+            status, data = 500, json.dumps(failure("internal")).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -286,7 +293,8 @@ class RunnerHandler(BaseHTTPRequestHandler):
             raise Rejection(429, **rejection)
         started = time.monotonic()
         try:
-            result = run_claude(self.server.claude_path, purpose, prompt, config.oauth_token)
+            result = run_claude(self.server.claude_path, purpose, prompt, config.oauth_token,
+                                config.analysis_schema_argument)
         except Exception as error:
             # 띄우다 실패한 것(사전 검사 뒤)도 여기 — 부른 쪽이 닫힌 쪽이라 failed 로 센다
             log_internal_error(request_id, self.path, error)
@@ -298,9 +306,14 @@ class RunnerHandler(BaseHTTPRequestHandler):
         except LedgerUnavailable:
             # 이미 부른 뒤다 — 답은 그대로 주고, 장부에 "running" 으로 남은 줄을 로그로 드러낸다
             note = "ledger=unfinished"
-        log_run(request_id, purpose.name, result.result, duration_ms, result.usage, note)
+        log_run(request_id, purpose.name, result.result, duration_ms, result.usage, note, result.error_code)
         if result.error_code is not None:
             return FAILURE_STATUS[result.error_code], failure(result.error_code)
+        if purpose.answer_schema is not None:
+            # 검증된 칸만 — 봉투의 다른 칸(session_id · 비용 · result 의 글)은 싣지 않는다
+            return 200, {"success": True, "data": {
+                "answer": result.answer, "purpose": purpose.name, "request_id": request_id,
+                "duration_ms": duration_ms, "usage": result.usage}}
         return 200, {"success": True, "data": {
             "text": result.text, "purpose": purpose.name, "request_id": request_id,
             "duration_ms": duration_ms, "usage": result.usage, "truncated": result.truncated}}

@@ -80,6 +80,7 @@ class CallerCannotChooseArgumentsTest(RunnerTestCase):
                 self.assertEqual(self.started_count(), 0, f"모르는 칸 {field} 이 있는데 claude 를 띄웠다")
 
     def test_unknown_purpose_is_422_without_calling_claude(self):
+        # 이 테스트의 서버는 chat 하나만 받는다 — 용도 표에 있는 이름이라도 그 서버의 표에 없으면 모른다
         for purpose in ("study", "analysis", "CHAT", "", None, 1, ["chat"]):
             with self.subTest(purpose=purpose):
                 self.assert_error(self.run_claude(purpose=purpose), 422, "unknown_purpose")
