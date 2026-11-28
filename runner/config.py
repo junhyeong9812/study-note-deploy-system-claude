@@ -33,6 +33,8 @@ class RunnerConfig:
     settings_secret: str = field(repr=False)
     oauth_token: str = field(repr=False)
     ledger_path: str
+    # 있으면 호출마다 먼저 이 키로(API 의 길) 부르고, 크레딧 · 키의 문제일 때만 구독 토큰으로 넘긴다. 빈 글자면 구독의 길만
+    api_key: str = field(default="", repr=False)
     purposes: dict = field(default_factory=lambda: dict(PURPOSES))
     # 느린 연결이 스레드를 붙잡지 못하게 — 요청 하나(머리글 + 본문)를 받는 전체 기한 · 동시에 처리하는 연결 수
     # (전체 · 출발지 주소마다 — 한 주소가 자기 몫을 다 써도 다른 주소는 받는다)
@@ -53,6 +55,8 @@ class RunnerConfig:
             call_secret=environment.get("CLAUDE_RUNNER_SECRET", ""),
             settings_secret=environment.get("CLAUDE_RUNNER_SETTINGS_SECRET", ""),
             oauth_token=environment.get("CLAUDE_CODE_OAUTH_TOKEN", ""),
+            # 자기 이름으로만 읽는다 — ANTHROPIC_API_KEY 는 설정이 아니다. 공백뿐이면 없음
+            api_key=(environment.get("CLAUDE_RUNNER_API_KEY") or "").strip(),
             ledger_path=environment.get("CLAUDE_RUNNER_LEDGER_PATH") or DEFAULT_LEDGER_PATH,
             run_as_user_id=positive_id(environment, "CLAUDE_RUNNER_USER_ID"),
             run_as_group_id=positive_id(environment, "CLAUDE_RUNNER_GROUP_ID"),

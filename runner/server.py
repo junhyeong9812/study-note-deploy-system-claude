@@ -6,6 +6,7 @@
 import glob
 import hmac
 import json
+import math
 import os
 import re
 import shutil
@@ -19,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from runner.claude_process import ClaudeResult, run_claude
+from runner.claude_process import API_KEY_ENVIRONMENT_NAME, TOKEN_ENVIRONMENT_NAME, ClaudeResult, run_claude
 from runner.usage_ledger import LedgerUnavailable, LimitsUnavailable, UsageLedger
 
 SERVER_NAME = "claude-runner"
@@ -33,10 +34,13 @@ LIMITS_FIELDS = {"enabled", "total", "purposes", "changed_by"}
 LIMIT_PAIR_KEYS = {"per_day", "per_hour"}
 MAX_LIMIT = 1000
 MAX_CHANGED_BY_CHARACTERS = 200
-FAILURE_STATUS = {"claude_failed": 502, "bad_output": 502, "invalid_answer": 502, "timeout": 504, "internal": 500}
+FAILURE_STATUS = {"claude_failed": 502, "bad_output": 502, "invalid_answer": 502, "timeout": 504, "internal": 500,
+                  "token_missing": 503}
 # 이어지는 실패로 세는 결과 — 토큰의 만료 · 인증 실패가 드러나는 꼴. timeout · invalid_answer · internal 은 수를 그대로 둔다
 COUNTED_FAILURE_CODES = {"claude_failed", "bad_output"}
 FAILING_THRESHOLD = 3
+# API 의 길이 크레딧 · 키의 문제로 넘긴 뒤 첫 시도를 건너뛰는 시간 — 메모리에만(다시 뜨면 API 부터)
+API_COOLDOWN_SECONDS = 600
 
 
 class Rejection(Exception):
@@ -54,8 +58,10 @@ def failure(code, **details):
     return {"success": False, "error": {"code": code, **details}}
 
 
-def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note=None, error_code=None):
-    # 프롬프트 · 답 · 오류 글은 적지 않는다 — 요청 ID · 용도 · 결과 · 실패의 코드(고정 낱말) · 걸린 시간 · 사용량의 수만
+def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note=None, error_code=None,
+            path=None, fallback=None):
+    # 프롬프트 · 답 · 오류 글은 적지 않는다 — 요청 ID · 용도 · 결과 · 실패의 코드(고정 낱말) · 걸린 시간 · 사용량의 수 ·
+    # 결과를 낸 길과 넘긴 까닭(둘 다 닫힌 낱말)만
     fields = [f"purpose={purpose_name}", f"result={result}"]
     if error_code is not None:
         fields.append(f"error={error_code}")
@@ -63,6 +69,10 @@ def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note
         fields.append(f"duration_ms={duration_ms}")
     if usage is not None:
         fields += [f"{key}={'null' if value is None else value}" for key, value in usage.items()]
+    if path is not None:
+        fields.append(f"path={path}")
+    if fallback is not None:
+        fields.append(f"fallback={fallback}")
     if note:
         fields.append(note)
     print(f"{request_id}:{SERVER_NAME}:run {' '.join(fields)}", flush=True)
@@ -265,7 +275,9 @@ class RunnerHandler(BaseHTTPRequestHandler):
         else:
             request_id = uuid.uuid4().hex
         self.request_id = request_id
-        if not config.oauth_token:
+        # 키가 있고 식히는 중이 아니면 API 의 길부터 — 그때는 구독 토큰이 없어도 부른다(넘길 때 token_missing)
+        api_first = bool(config.api_key) and self.server.api_cooling_seconds() == 0
+        if not config.oauth_token and not api_first:
             log_run(request_id, purpose.name, "token_missing")
             raise Rejection(503, "token_missing")
         if not claude_available(self.server.claude_path):
@@ -277,11 +289,11 @@ class RunnerHandler(BaseHTTPRequestHandler):
             raise Rejection(429, "busy")
         # 자리는 응답을 쓰기 전에 놓는다 — 바로 이은 요청이 busy 를 받지 않게
         try:
-            return self.run_admitted(purpose, prompt, request_id)
+            return self.run_admitted(purpose, prompt, request_id, api_first)
         finally:
             self.server.run_lock.release()
 
-    def run_admitted(self, purpose, prompt, request_id):
+    def run_admitted(self, purpose, prompt, request_id, api_first):
         config, ledger = self.server.config, self.server.ledger
         try:
             call_id, rejection = ledger.admit_call(purpose.name, request_id, self.server.clock())
@@ -295,9 +307,27 @@ class RunnerHandler(BaseHTTPRequestHandler):
             log_run(request_id, purpose.name, rejection["code"])
             raise Rejection(429, **rejection)
         started = time.monotonic()
+        # 시간 상한은 호출 전체에 — 넘긴 둘째 자식은 첫 자식이 쓰고 남은 시간만 받는다
+        deadline = started + purpose.timeout_seconds
+        path, fallback, subscription_turn = "api", None, not api_first
         try:
-            result = run_claude(self.server.claude_path, purpose, prompt, config.oauth_token,
-                                config.analysis_schema_argument)
+            if api_first:
+                result = run_claude(self.server.claude_path, purpose, prompt, API_KEY_ENVIRONMENT_NAME,
+                                    config.api_key, deadline, config.analysis_schema_argument)
+                fallback = result.fallback
+                if fallback is not None:
+                    # 구독의 길이 어떻게 끝나든 식힌다 — 다음 질문이 실패할 시도를 되풀이하지 않게
+                    self.server.start_api_cooling()
+                    if not config.oauth_token:
+                        result = ClaudeResult(result="failed", error_code="token_missing")
+                    elif deadline - time.monotonic() <= 0:
+                        result = ClaudeResult(result="timed_out", error_code="timeout")
+                    else:
+                        subscription_turn = True
+            if subscription_turn:
+                path = "subscription"
+                result = run_claude(self.server.claude_path, purpose, prompt, TOKEN_ENVIRONMENT_NAME,
+                                    config.oauth_token, deadline, config.analysis_schema_argument)
         except Exception as error:
             # 띄우다 실패한 것(사전 검사 뒤)도 여기 — 부른 쪽이 닫힌 쪽이라 failed 로 센다
             log_internal_error(request_id, self.path, error)
@@ -305,11 +335,13 @@ class RunnerHandler(BaseHTTPRequestHandler):
         duration_ms = int((time.monotonic() - started) * 1000)
         note = None
         try:
-            ledger.finish_call(call_id, result.result, duration_ms, result.usage)
+            ledger.finish_call(call_id, result.result, duration_ms, result.usage, path)
         except LedgerUnavailable:
             # 이미 부른 뒤다 — 답은 그대로 주고, 장부에 "running" 으로 남은 줄을 로그로 드러낸다
             note = "ledger=unfinished"
-        log_run(request_id, purpose.name, result.result, duration_ms, result.usage, note, result.error_code)
+        # 키가 없으면 길의 칸을 적지 않는다(앞 판의 줄 그대로)
+        log_run(request_id, purpose.name, result.result, duration_ms, result.usage, note, result.error_code,
+                path if config.api_key else None, fallback)
         # 응답을 쓰기 전에 센다 — 호출하는 쪽이 떠나도 claude 가 끝난 결과대로
         self.server.record_claude_outcome(request_id, result.error_code)
         if result.error_code is not None:
@@ -327,9 +359,13 @@ class RunnerHandler(BaseHTTPRequestHandler):
     def get_usage(self):
         self.require_settings_secret()
         try:
-            return 200, {"success": True, "data": self.server.ledger.usage_view(self.server.clock())}
+            data = self.server.ledger.usage_view(self.server.clock())
         except LedgerUnavailable:
             raise Rejection(503, "ledger_unavailable") from None
+        # 키가 없으면 길마다의 수를 내지 않는다(앞 판의 칸 그대로 — 헬스 · 로그와 같게)
+        if not self.server.config.api_key:
+            data.pop("paths", None)
+        return 200, {"success": True, "data": data}
 
     def get_limits(self):
         self.require_settings_secret()
@@ -372,11 +408,17 @@ class RunnerHandler(BaseHTTPRequestHandler):
             status = "claude_failing"
         else:
             status = "ok"
-        return (200 if status == "ok" else 503), {
+        document = {
             "status": status, "ledger_readable": ledger_readable, "ledger_writable": ledger_writable,
             "claude_available": available, "token_configured": token_configured,
             "running": self.server.run_lock.locked(), "enabled": enabled,
             "consecutive_failures": consecutive_failures}
+        # 키가 없으면 칸이 없다(= 키 없음). 키 자체는 있다/없다 말고는 내지 않는다
+        if config.api_key:
+            cooling_seconds = self.server.api_cooling_seconds()
+            document["api_path"] = "cooling" if cooling_seconds else "active"
+            document["api_cooling_seconds"] = cooling_seconds
+        return (200 if status == "ok" else 503), document
 
 
 ROUTES = {
@@ -445,6 +487,20 @@ class RunnerServer(ThreadingHTTPServer):
             if previous >= FAILING_THRESHOLD:
                 print(f"{request_id}:{SERVER_NAME}:health recovered after={previous}", flush=True)
 
+    def start_api_cooling(self):
+        with self.api_path_lock:
+            self.api_cooling_started = self.clock()
+
+    def api_cooling_seconds(self):
+        """식히는 중이면 남은 초(올림 — 1 이상), 아니면 0."""
+        with self.api_path_lock:
+            started = self.api_cooling_started
+        if started is None:
+            return 0
+        remaining = API_COOLDOWN_SECONDS - (self.clock() - started).total_seconds()
+        # 단순화: 시계가 뒤로 가면 남은 초가 600 을 넘을 수 있다, 시계를 단조 시계로 바꿀 때 막는다
+        return math.ceil(remaining) if remaining > 0 else 0
+
     def handle_error(self, request, client_address):
         # 기본은 표준 오류에 traceback 을 쓴다 — 예외 글에 경로 · 환경이 섞일 수 있어 종류만 한 줄로 남긴다
         error = sys.exc_info()[1]
@@ -480,4 +536,7 @@ def create_server(address, config, clock=None):
     # 이어지는 실패의 수 — 메모리에만(다시 뜨면 0)
     server.failures_lock = threading.Lock()
     server.consecutive_failures = 0
+    # API 의 길을 식히기 시작한 시각(서버의 시계) — 메모리에만
+    server.api_path_lock = threading.Lock()
+    server.api_cooling_started = None
     return server

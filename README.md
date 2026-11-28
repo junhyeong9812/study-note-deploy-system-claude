@@ -10,7 +10,8 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 - 호출하는 쪽은 **용도 이름 + 프롬프트**만 보낸다. `claude` 의 인자(모델 · 출력 꼴 · 시간 상한 · 크기 상한)는 이 서비스가 용도마다 고정한다(`runner/purposes.py`). 본문에 그 밖의 칸이 있으면 거절한다.
 - 동시에 한 건 — 용도를 넘어 하나다. 둘째 요청은 기다리지 않고 `429 busy`(분석이 도는 동안의 채팅도).
-- 구독 토큰은 이 컨테이너의 환경에만 있고 `claude` 프로세스에게만 넘어간다. 응답 · 로그 · 헬스 · 장부 · 오류 글에 없다.
+- 구독 토큰(과 선택인 API 키)은 이 컨테이너의 환경에만 있고 `claude` 프로세스에게만 넘어간다. 응답 · 로그 · 헬스 · 장부 · 오류 글에 없다.
+- API 키(`CLAUDE_RUNNER_API_KEY`)를 두면 호출마다 **API 키로 먼저** 부르고, 크레딧 · 키의 문제일 때만 구독 토큰으로 넘긴다(아래 "API 키를 먼저").
 - 파이썬 표준 라이브러리만 쓴다.
 
 ## API
@@ -25,7 +26,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 | `PUT /limits` | `X-Claude-Runner-Settings-Secret` | 200(바뀐 값) | 401 · 422 `invalid_body` · `unknown_field` · `invalid_limits` · `invalid_changed_by` · 503 `limits_unavailable` |
 | `GET /health` | 없음 | 200 | 503(`status` 가 `ledger_unavailable` · `claude_unavailable` · `token_missing` · `claude_failing`) — 봉투 없음 |
 
-그 밖의 경로 · 메서드는 404 `not_found`. 검사 순서: 경로 → 인증 → 본문의 길이 · 꼴 → 칸 → 토큰 → `claude` 실행 파일 → 동시 한 건 → 상한 → `claude`.
+그 밖의 경로 · 메서드는 404 `not_found`. 검사 순서: 경로 → 인증 → 본문의 길이 · 꼴 → 칸 → 토큰(API 의 길을 쓸 때는 보지 않는다) → `claude` 실행 파일 → 동시 한 건 → 상한 → `claude`.
 아주 깊게 겹친 JSON 본문도 422 `invalid_body`(`POST /runs` · `PUT /limits`).
 
 ```jsonc
@@ -47,16 +48,30 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 { "now": "…+09:00", "day_started_at": "…T00:00:00+09:00", "enabled": true,
   "total": { "today": 3, "last_hour": 1, "per_day": 30, "per_hour": 10 },
   "purposes": { "chat": { "today": 3, "last_hour": 1, "per_day": 30, "per_hour": 10 } },
+  "paths": { "api": { "today": 2, "last_hour": 1 }, "subscription": { "today": 1, "last_hour": 0 } },   // API 키가 있을 때만
   "recent": [ { "started_at": "…", "request_id": "…", "purpose": "chat", "result": "succeeded", "duration_ms": 8123, "usage": { … } } ] }
 
 // GET /health
 { "status": "ok", "ledger_readable": true, "ledger_writable": true, "claude_available": true,
-  "token_configured": true, "running": false, "enabled": true, "consecutive_failures": 0 }
+  "token_configured": true, "running": false, "enabled": true, "consecutive_failures": 0,
+  "api_path": "active", "api_cooling_seconds": 0 }   // 이 두 칸은 API 키가 있을 때만
 ```
 
 헬스의 `status` 는 이 차례로 정한다: `ledger_unavailable`(장부를 읽을 수 없거나 쓸 수 없다) → `claude_unavailable`(`claude` 실행 파일이 없거나 실행할 수 없다) → `token_missing` → `claude_failing`(이어지는 실패가 3 이상 — 아래) → `ok`. 쓰기는 값이 같은 `UPDATE` 를 실제로 해 본 뒤 되돌려 본다(장부의 내용은 바뀌지 않는다). 헬스는 `claude` 를 띄우지 않고, 도는 호출이나 느린 연결을 기다리지 않는다. `claude` 의 경로는 뜰 때 한 번 절대 경로로 정하고(이름은 `PATH` 에서, 상대 경로는 뜬 자리 기준) 헬스와 `POST /runs` 가 그 한 값을 쓴다.
 
 **이어지는 실패**(`consecutive_failures`, 정수 — 늘 있다): 실제로 `claude` 를 띄운 호출이 `claude_failed`(종료 코드가 0 이 아님 · `is_error`) 또는 `bad_output` 으로 끝나면 1 늘고, 성공(잘린 답 포함) 한 번이면 0 이다. `claude` 를 띄우지 않은 거절 전부 · `timeout` · `invalid_answer` · `internal` · 다 받기 전에 닫은 연결은 수를 그대로 둔다(늘지도 0 이 되지도 않는다). 답을 쓰기 전에 호출하는 쪽이 떠나도 `claude` 가 끝난 결과대로 센다. 3 이상이면 헬스가 503 `claude_failing` — 토큰의 만료 · 인증 실패가 이것으로 알림의 감시에 드러난다. 503 인 동안에도 호출은 받는다(성공 한 번이 푼다). 앞의 까닭(`ledger_unavailable` 등)이 걸려 있어도 수는 칸에 보인다. 수는 메모리에만 있다(장부 · 파일에 적지 않는다).
+
+### API 키를 먼저
+
+`CLAUDE_RUNNER_API_KEY` 가 있으면(양끝 공백을 걷어 비지 않으면) 호출마다:
+
+1. **API 의 길**: 같은 인자 · 같은 제한으로 `claude` 를 띄우되 환경에 `ANTHROPIC_API_KEY`=설정의 키만 주고 구독 토큰은 주지 않는다(크레딧으로 과금된다).
+2. 그 출력(JSON 객체)의 `is_error` 가 참이고 `api_error_status` 가 정수이며 **401 · 403**(키가 거절됨 — `fallback=api_key_rejected`) 이거나 **402** 또는 **400 + `result` 에 "credit balance is too low"**(크레딧 소진 — `fallback=api_credit_exhausted`)일 때만 — 종료 코드와 상관없이 — **구독의 길**(지금의 환경: 토큰만, 키 없음)로 한 번 더 띄운다. 그 결과가 그 호출의 결과다. 그 밖의 실패(429 · 529 · 서버 오류 · 시간 초과 · 깨진 출력 · 출력 상한)는 넘기지 않고 지금의 판정 그대로.
+3. 시간 상한은 **호출 전체**에 건다 — 둘째 자식은 첫 자식이 쓰고 남은 시간만 받고, 남은 시간이 없으면 띄우지 않고 504 `timeout`.
+4. 넘기면 **10분 동안 식힌다** — 첫 시도를 건너뛰고 곧바로 구독의 길로 간다(구독의 길이 실패해도 식힌다). 메모리에만 있어 다시 뜨면 API 부터.
+5. 구독 토큰이 없으면 API 의 길만 돈다 — 넘겨야 할 때 · 식히는 동안은 503 `token_missing`(넘겨야 했던 호출은 `failed` 로 센다).
+
+넘긴 호출은 상한 · 장부에서 **한 번**이고, 이어지는 실패는 구독의 길의 결과로만 센다(넘김 자체는 실패가 아니다). 헬스의 `api_path` 는 `active` · `cooling`, `api_cooling_seconds` 는 남은 초(올림, `active` 면 0) — 키가 없으면 두 칸 모두 없다. 식히는 중이어도 `status` 는 바뀌지 않는다.
 
 ### 연결
 
@@ -105,7 +120,8 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 - 장부: SQLite 파일 하나(`CLAUDE_RUNNER_LEDGER_PATH`, 컨테이너에서는 볼륨의 `/data/claude-runner.sqlite3`) — 표 `calls`(호출마다 한 줄) · `limits`(전체와 용도별의 하루 · 한 시간) · `limit_settings`(켬/끔 · 바꾼 시각 · 사람). 프롬프트 · 답 · 비밀값은 적지 않는다. 표와 처음 상한(전체 · 용도별 모두 하루 30 · 한 시간 10, 켬)은 뜰 때 한 번 만든다 — 이미 있으면 그대로 둔다.
 - 하루는 **서울 자정부터**, 한 시간은 **미끄러지는 60분**(꼭 60분 전의 것은 빠진다). 전체를 먼저, 그다음 용도의 몫을 본다(하루 → 한 시간 차례).
-- 세는 결과: `running` · `succeeded` · `failed` · `timed_out` · `interrupted`(실패 · 시간 초과 · 끊긴 호출도 구독 한도를 쓴다). 목록에만 남고 세지 않는 결과: `limit_reached` · `disabled`. `busy` · `token_missing` · `claude_unavailable` · 인증 · 본문 거절은 장부에 남지 않는다.
+- 세는 결과: `running` · `succeeded` · `failed` · `timed_out` · `interrupted`(실패 · 시간 초과 · 끊긴 호출도 구독 한도를 쓴다). 목록에만 남고 세지 않는 결과: `limit_reached` · `disabled`. `busy` · `token_missing`(넘겨야 했던 호출 말고) · `claude_unavailable` · 인증 · 본문 거절은 장부에 남지 않는다.
+- 길마다의 수(`paths` — API 키가 있을 때만 · 키가 없으면 칸이 없다): `claude` 를 띄운 줄을 **결과를 낸 길**(`api` · `subscription`)로 센다 — 넘긴 호출은 `subscription` 하나. 세는 결과 · 창은 위와 같다. 길의 칸(`calls.path`)이 없던 앞 판의 장부는 뜰 때 칸을 더하고, 옛 줄은 어느 길로도 세지 않는다. 뜰 때 더하지 못하면(예: 다른 연결이 잠금을 쥠) 시작 로그 `ledger=unavailable` 이 남고 `GET /usage` 는 503 `ledger_unavailable` 이며, 호출마다 줄을 적기 전에 다시 더해 본다 — 더하면 그때부터 낫고, 더하지 못하면 그 호출은 `claude` 를 부르지 않고 503 `ledger_unavailable`.
 - 세는 창의 위쪽은 지금까지다 — 시계가 뒤로 가 미래 시각이 된 줄은 그 시각이 올 때까지 세지 않는다(`recent` 목록에는 보인다).
 - `claude` 실행 파일(뜰 때 정한 경로)이 없거나 실행할 수 없으면 부르기 전에 503 `claude_unavailable` — 띄우지 못한 것은 호출이 아니라 세지 않는다. 그 확인을 지난 뒤의 띄우기 실패(그 사이에 파일이 사라진 경우 포함)는 500 `internal` 이고 `failed` 로 센다.
 - `claude` 와 주고받는 도중 예기치 않은 예외가 나도 `claude` 의 프로세스 그룹을 끝낸다(500 `internal` · `failed` 로 센다).
@@ -115,7 +131,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 ### 로그
 
-호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal`. 성공에는 없다). 운영자는 분석에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 부른 뒤 장부를 고치지 못하면 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다).
+호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal` · `token_missing`(넘겨야 했는데 구독 토큰이 없을 때). 성공에는 없다). 운영자는 분석에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 칸의 차례는 `purpose=` · `result=` · `error=` · `duration_ms=` · 사용량의 수 · `path=` · `fallback=` · `ledger=unfinished` 다(없는 칸은 건너뛴다). API 키가 있으면 `claude` 를 띄운 호출의 줄에 `path=api|subscription`(결과를 낸 길)과, 그 호출에서 넘겼으면 `fallback=api_key_rejected|api_credit_exhausted` 가 붙는다 — 키가 없으면 두 칸 모두 없다. 부른 뒤 장부를 고치지 못하면 줄의 맨 끝에 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다). `claude` 의 오류 칸 · 글은 적지 않는다.
 
 헬스의 상태가 바뀔 때만 그 호출의 `run` 줄 뒤에 한 줄 — 이어지는 실패가 3 에 닿은 호출은 `요청ID:claude-runner:health claude_failing consecutive_failures=3`, 3 이상에서 성공한 호출은 `요청ID:claude-runner:health recovered after=<풀리기 전의 수>`. 4번째 이후의 실패 · 3 에 닿지 않은 채의 성공 · 헬스 요청은 줄을 쓰지 않는다.
 
@@ -125,7 +141,8 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 |---|---|---|
 | `CLAUDE_RUNNER_SECRET` | (빈 글자) | 호출용 비밀값. 비우면 `POST /runs` 를 전부 401 |
 | `CLAUDE_RUNNER_SETTINGS_SECRET` | (빈 글자) | 설정용 비밀값. 비우거나 호출용과 같으면 설정 경로를 전부 401 |
-| `CLAUDE_CODE_OAUTH_TOKEN` | (빈 글자) | 구독 토큰. 비우면 헬스 503 · 호출 503 `token_missing` |
+| `CLAUDE_CODE_OAUTH_TOKEN` | (빈 글자) | 구독 토큰. 비우면 헬스 503 · 호출 503 `token_missing`(API 키가 있으면 API 의 길은 돈다) |
+| `CLAUDE_RUNNER_API_KEY` | (빈 글자) | 선택 — Anthropic API 키. 있으면 호출마다 먼저 이 키로 부르고 크레딧 · 키의 문제일 때만 구독 토큰으로 넘긴다(위 "API 키를 먼저"). 비었거나 공백뿐이면 구독의 길만. 실행 자리의 환경에 `ANTHROPIC_API_KEY` 라는 이름으로 두지 않는다(그 이름은 읽지 않는다) |
 | `CLAUDE_RUNNER_LEDGER_PATH` | `/data/claude-runner.sqlite3` | 장부 파일 |
 | `CLAUDE_RUNNER_CLAUDE_PATH` | `claude` | `claude` 실행 파일 |
 | `CLAUDE_RUNNER_HOST` | `0.0.0.0` | 서버가 듣는 주소(컨테이너 안) |
@@ -179,7 +196,7 @@ bash scripts/container-check.sh <이미지>    # 주어진 이미지를 검사�
 - 프롬프트는 **표준 입력**으로만 준다 — 인자로 주면 `-` 로 시작하는 글이 옵션으로 읽힌다.
 - 프롬프트 앞에 **고정 머리말**(`runner/claude_process.py` 의 `PROMPT_LEAD`)을 붙인다 — 프롬프트의 첫 글자(`!` `/` `-` `#` `@`)가 입력의 첫 글자가 되지 않게. 프롬프트 글 자체는 바꾸지 않는다. 머리말의 문장은 **차단의 겹이 아니다**(글로 뒤집힐 수 있다) — 막는 것은 인자와 환경이다. 실측에 쓴 문장 그대로라 바꾸면 다시 잰다.
 - `--tools ""` 는 내장 도구를, `--strict-mcp-config` 는 MCP 를 비운다. `--restricted` 는 사용자 · 프로젝트 · 로컬 설정 파일을 무시하고 작업 폴더 밖의 `@` 첨부를 막는다. `--no-session-persistence` 는 세션 기록을 남기지 않는다. `--disable-slash-commands` 는 `/` 로 시작하는 글을 명령으로 다루지 않는다. `--safe-mode` 는 지시 파일 · 스킬 · 플러그인 · 훅을 끈다.
-- `claude` 의 환경은 **허용 목록만**: `PATH` · `HOME` · `LANG` · `LC_ALL`(있으면) + 설정의 토큰(`CLAUDE_CODE_OAUTH_TOKEN`) + `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`(`@경로` 첨부를 끈다). 실행 자리의 비밀값 · `ANTHROPIC_API_KEY` · `ANTHROPIC_BASE_URL` · `CLAUDE_CONFIG_DIR` 같은 이름은 넘기지 않는다.
+- `claude` 의 환경은 **허용 목록만**: `PATH` · `HOME` · `LANG` · `LC_ALL`(있으면) + 자격 **하나** — 구독의 길은 설정의 토큰(`CLAUDE_CODE_OAUTH_TOKEN`), API 의 길은 설정의 키(`ANTHROPIC_API_KEY` 라는 이름으로) — + `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`(`@경로` 첨부를 끈다). 실행 자리의 비밀값 · 실행 자리 자신의 환경에 든 `ANTHROPIC_API_KEY` · `ANTHROPIC_BASE_URL` · `CLAUDE_CONFIG_DIR` 같은 이름은 넘기지 않는다.
 - 요청마다 새로 만든 **빈 임시 폴더**에서 돌고 끝나면 지운다(지우기의 실패는 응답을 바꾸지 않는다).
 - UTF-8 로 바꿀 수 없는 프롬프트(짝 없는 대리쌍)는 띄우기 전에 422.
 - 시간 상한을 넘으면 `claude` 의 **프로세스 그룹**(그것이 띄운 자식 포함)을 끝내고 504. `claude` 의 표준 오류는 버린다(응답 · 로그에 싣지 않는다).
@@ -190,7 +207,7 @@ bash scripts/container-check.sh <이미지>    # 주어진 이미지를 검사�
 - **분석 한 번이 240초까지 채팅을 막는다** — 동시에 한 건이라 분석이 도는 동안의 채팅은 기다리지 않고 429 `busy` 다(대기열 · 우선순위는 두지 않는다).
 - 분석의 `--json-schema` 가 도구를 모두 끈 이 판(2.1.331)의 `claude` 에서 `structured_output` 을 채우는지는 실제로 재지 않았다 — 비어 오면 `result` 글에서 읽고, 그래도 안 되면 `CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT=off`.
 
-- **실제 `claude` 로 아직 재지 않은 것**(사용자의 토큰이 필요하다): 토큰의 환경 변수 이름(`CLAUDE_CODE_OAUTH_TOKEN`)으로 컨테이너 안에서 로그인되는가 · `--model sonnet` · `--output-format json` 의 `usage` 칸 · 한도에 닿았을 때와 토큰이 만료됐을 때의 출력. 그 전까지의 계약은 가짜 `claude`(`tests/fake_claude.py`)로 고정했다. 도구 없음의 실측은 `tools/claude-bridge` 에서 같은 판(2.1.331)으로 PC 에서 한 것이다 — 컨테이너 안에서 다시 잰다.
+- **실제 `claude` 로 아직 재지 않은 것**(사용자의 토큰이 필요하다): 토큰의 환경 변수 이름(`CLAUDE_CODE_OAUTH_TOKEN`)으로 컨테이너 안에서 로그인되는가 · `--model sonnet` · `--output-format json` 의 `usage` 칸 · 한도에 닿았을 때와 토큰이 만료됐을 때의 출력 · **API 크레딧이 바닥났을 때의 출력**(넘김의 400 + "credit balance is too low" · 402 는 문서의 꼴이다 — 틀린 키의 401 만 11-27 에 실측). 그 전까지의 계약은 가짜 `claude`(`tests/fake_claude.py`)로 고정했다. 도구 없음의 실측은 `tools/claude-bridge` 에서 같은 판(2.1.331)으로 PC 에서 한 것이다 — 컨테이너 안에서 다시 잰다.
 - 관리(조직) 정책 설정과 관리 플러그인의 훅은 `--safe-mode` · `--restricted` 로 꺼지지 않는다(도움말). 이 컨테이너에는 둘 다 없다.
 - 도구가 없는 모델은 파일 읽기 · 명령 실행을 요구하는 질문에 지어낸 내용을 답할 수 있다(옛 통로에서 관찰).
 - 옛 통로에서 가끔 `claude` 가 끝나지 않아 시간 초과가 났다(원인 미확인). 이 서비스는 그 경우 120초 뒤 504 를 주고 자리를 놓는다 — 그 호출도 센다.
