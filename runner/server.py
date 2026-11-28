@@ -34,6 +34,9 @@ LIMIT_PAIR_KEYS = {"per_day", "per_hour"}
 MAX_LIMIT = 1000
 MAX_CHANGED_BY_CHARACTERS = 200
 FAILURE_STATUS = {"claude_failed": 502, "bad_output": 502, "invalid_answer": 502, "timeout": 504, "internal": 500}
+# 이어지는 실패로 세는 결과 — 토큰의 만료 · 인증 실패가 드러나는 꼴. timeout · invalid_answer · internal 은 수를 그대로 둔다
+COUNTED_FAILURE_CODES = {"claude_failed", "bad_output"}
+FAILING_THRESHOLD = 3
 
 
 class Rejection(Exception):
@@ -307,6 +310,8 @@ class RunnerHandler(BaseHTTPRequestHandler):
             # 이미 부른 뒤다 — 답은 그대로 주고, 장부에 "running" 으로 남은 줄을 로그로 드러낸다
             note = "ledger=unfinished"
         log_run(request_id, purpose.name, result.result, duration_ms, result.usage, note, result.error_code)
+        # 응답을 쓰기 전에 센다 — 호출하는 쪽이 떠나도 claude 가 끝난 결과대로
+        self.server.record_claude_outcome(request_id, result.error_code)
         if result.error_code is not None:
             return FAILURE_STATUS[result.error_code], failure(result.error_code)
         if purpose.answer_schema is not None:
@@ -354,18 +359,24 @@ class RunnerHandler(BaseHTTPRequestHandler):
         available = claude_available(self.server.claude_path)
         # 토큰은 있다/없다만 — 길이 · 앞 글자도 내지 않는다
         token_configured = bool(config.oauth_token)
+        # 잠금 아래에서 한 번만 읽는다 — 상태와 칸이 같은 수에서 나오게
+        with self.server.failures_lock:
+            consecutive_failures = self.server.consecutive_failures
         if not (ledger_readable and ledger_writable):
             status = "ledger_unavailable"
         elif not available:
             status = "claude_unavailable"
         elif not token_configured:
             status = "token_missing"
+        elif consecutive_failures >= FAILING_THRESHOLD:
+            status = "claude_failing"
         else:
             status = "ok"
         return (200 if status == "ok" else 503), {
             "status": status, "ledger_readable": ledger_readable, "ledger_writable": ledger_writable,
             "claude_available": available, "token_configured": token_configured,
-            "running": self.server.run_lock.locked(), "enabled": enabled}
+            "running": self.server.run_lock.locked(), "enabled": enabled,
+            "consecutive_failures": consecutive_failures}
 
 
 ROUTES = {
@@ -419,6 +430,21 @@ class RunnerServer(ThreadingHTTPServer):
         finally:
             self.return_connection_share(client_address[0])
 
+    def record_claude_outcome(self, request_id, error_code):
+        """claude 가 끝난 결과로 이어지는 실패의 수를 고친다 — 상태가 바뀔 때만 로그 한 줄."""
+        if error_code in COUNTED_FAILURE_CODES:
+            with self.failures_lock:
+                self.consecutive_failures += 1
+                reached = self.consecutive_failures == FAILING_THRESHOLD
+            if reached:
+                print(f"{request_id}:{SERVER_NAME}:health claude_failing consecutive_failures={FAILING_THRESHOLD}",
+                      flush=True)
+        elif error_code is None:
+            with self.failures_lock:
+                previous, self.consecutive_failures = self.consecutive_failures, 0
+            if previous >= FAILING_THRESHOLD:
+                print(f"{request_id}:{SERVER_NAME}:health recovered after={previous}", flush=True)
+
     def handle_error(self, request, client_address):
         # 기본은 표준 오류에 traceback 을 쓴다 — 예외 글에 경로 · 환경이 섞일 수 있어 종류만 한 줄로 남긴다
         error = sys.exc_info()[1]
@@ -451,4 +477,7 @@ def create_server(address, config, clock=None):
     server.ledger = ledger
     server.clock = clock or utc_now
     server.run_lock = threading.Lock()
+    # 이어지는 실패의 수 — 메모리에만(다시 뜨면 0)
+    server.failures_lock = threading.Lock()
+    server.consecutive_failures = 0
     return server

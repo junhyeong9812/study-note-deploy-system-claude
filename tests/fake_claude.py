@@ -218,6 +218,13 @@ elif mode == "block":
     while not os.path.exists(CONFIG["release_path"]) and time.time() < deadline:
         time.sleep(0.02)
     sys.stdout.write(json_result("released"))
+elif mode == "block_fail":
+    # 풀 때까지 멈췄다가 실패로 끝난다 — 호출하는 쪽이 떠난 뒤의 실패를 흉내 낸다
+    deadline = time.time() + 10
+    while not os.path.exists(CONFIG["release_path"]) and time.time() < deadline:
+        time.sleep(0.02)
+    sys.stdout.write(json_result("failed with " + token_text, is_error=True))
+    exit_code = 3
 elif mode == "big_answer":
     sys.stdout.write(json_result("x" * 25000))
 elif mode == "huge_output":

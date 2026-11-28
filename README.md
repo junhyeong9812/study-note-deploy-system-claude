@@ -23,7 +23,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 | `GET /usage` | `X-Claude-Runner-Settings-Secret` | 200 | 401 · 503 `ledger_unavailable` |
 | `GET /limits` | `X-Claude-Runner-Settings-Secret` | 200 | 401 · 503 `limits_unavailable` |
 | `PUT /limits` | `X-Claude-Runner-Settings-Secret` | 200(바뀐 값) | 401 · 422 `invalid_body` · `unknown_field` · `invalid_limits` · `invalid_changed_by` · 503 `limits_unavailable` |
-| `GET /health` | 없음 | 200 | 503(`status` 가 `ledger_unavailable` · `claude_unavailable` · `token_missing`) — 봉투 없음 |
+| `GET /health` | 없음 | 200 | 503(`status` 가 `ledger_unavailable` · `claude_unavailable` · `token_missing` · `claude_failing`) — 봉투 없음 |
 
 그 밖의 경로 · 메서드는 404 `not_found`. 검사 순서: 경로 → 인증 → 본문의 길이 · 꼴 → 칸 → 토큰 → `claude` 실행 파일 → 동시 한 건 → 상한 → `claude`.
 아주 깊게 겹친 JSON 본문도 422 `invalid_body`(`POST /runs` · `PUT /limits`).
@@ -51,10 +51,12 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 // GET /health
 { "status": "ok", "ledger_readable": true, "ledger_writable": true, "claude_available": true,
-  "token_configured": true, "running": false, "enabled": true }
+  "token_configured": true, "running": false, "enabled": true, "consecutive_failures": 0 }
 ```
 
-헬스의 `status` 는 이 차례로 정한다: `ledger_unavailable`(장부를 읽을 수 없거나 쓸 수 없다) → `claude_unavailable`(`claude` 실행 파일이 없거나 실행할 수 없다) → `token_missing` → `ok`. 쓰기는 값이 같은 `UPDATE` 를 실제로 해 본 뒤 되돌려 본다(장부의 내용은 바뀌지 않는다). 헬스는 `claude` 를 띄우지 않고, 도는 호출이나 느린 연결을 기다리지 않는다. `claude` 의 경로는 뜰 때 한 번 절대 경로로 정하고(이름은 `PATH` 에서, 상대 경로는 뜬 자리 기준) 헬스와 `POST /runs` 가 그 한 값을 쓴다.
+헬스의 `status` 는 이 차례로 정한다: `ledger_unavailable`(장부를 읽을 수 없거나 쓸 수 없다) → `claude_unavailable`(`claude` 실행 파일이 없거나 실행할 수 없다) → `token_missing` → `claude_failing`(이어지는 실패가 3 이상 — 아래) → `ok`. 쓰기는 값이 같은 `UPDATE` 를 실제로 해 본 뒤 되돌려 본다(장부의 내용은 바뀌지 않는다). 헬스는 `claude` 를 띄우지 않고, 도는 호출이나 느린 연결을 기다리지 않는다. `claude` 의 경로는 뜰 때 한 번 절대 경로로 정하고(이름은 `PATH` 에서, 상대 경로는 뜬 자리 기준) 헬스와 `POST /runs` 가 그 한 값을 쓴다.
+
+**이어지는 실패**(`consecutive_failures`, 정수 — 늘 있다): 실제로 `claude` 를 띄운 호출이 `claude_failed`(종료 코드가 0 이 아님 · `is_error`) 또는 `bad_output` 으로 끝나면 1 늘고, 성공(잘린 답 포함) 한 번이면 0 이다. `claude` 를 띄우지 않은 거절 전부 · `timeout` · `invalid_answer` · `internal` · 다 받기 전에 닫은 연결은 수를 그대로 둔다(늘지도 0 이 되지도 않는다). 답을 쓰기 전에 호출하는 쪽이 떠나도 `claude` 가 끝난 결과대로 센다. 3 이상이면 헬스가 503 `claude_failing` — 토큰의 만료 · 인증 실패가 이것으로 알림의 감시에 드러난다. 503 인 동안에도 호출은 받는다(성공 한 번이 푼다). 앞의 까닭(`ledger_unavailable` 등)이 걸려 있어도 수는 칸에 보인다. 수는 메모리에만 있다(장부 · 파일에 적지 않는다).
 
 ### 연결
 
@@ -114,6 +116,8 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 ### 로그
 
 호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal`. 성공에는 없다). 운영자는 분석에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 부른 뒤 장부를 고치지 못하면 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다).
+
+헬스의 상태가 바뀔 때만 그 호출의 `run` 줄 뒤에 한 줄 — 이어지는 실패가 3 에 닿은 호출은 `요청ID:claude-runner:health claude_failing consecutive_failures=3`, 3 이상에서 성공한 호출은 `요청ID:claude-runner:health recovered after=<풀리기 전의 수>`. 4번째 이후의 실패 · 3 에 닿지 않은 채의 성공 · 헬스 요청은 줄을 쓰지 않는다.
 
 ## 환경 변수
 
@@ -198,5 +202,6 @@ bash scripts/container-check.sh <이미지>    # 주어진 이미지를 검사�
 - 사전 검사(있고 실행할 수 있음)를 지난 뒤 띄우기에 실패한 호출(예: 해석기가 없는 실행 파일)은 500 `internal` · `failed` 로 센다 — 실제로 띄웠는지 알 수 없을 때 세는 쪽이 닫힌 쪽이다. 로그는 `요청ID:claude-runner:internal_error path=/runs type=<예외 종류>` 한 줄.
 - 장부 폴더의 경로에 심볼릭 링크가 있으면 뜰 때 소유를 맞추지 않는다 — 그 폴더를 runner 가 쓸 수 없으면 헬스가 503 이다.
 - 헬스의 쓰기 확인은 되돌리는 트랜잭션이라 디스크가 찬 것은 실제 호출에서야 드러날 수 있다.
+- 토큰의 만료를 '만료'로 가르지는 못한다 — 실제 호출의 이어지는 실패(`claude_failing`)로 드러난다(실제 만료의 출력은 재지 않았다). 수는 메모리에만 있어 다시 뜨면 0 이다 — 만료된 채 다시 뜨면 세 번의 실패 뒤에 다시 드러난다. `timeout` 은 세지 않는다(끝나지 않는 `claude` 는 이것으로 드러나지 않는다).
 - 사용량은 호출 한 번이 끝난 뒤의 수다 — 구독 자체의 남은 한도는 알 수 없다.
 - 장부 파일이 깨졌거나 읽기 · 쓰기를 할 수 없으면 서비스는 뜨지만 헬스가 503 `ledger_unavailable` 이고 모든 호출이 503 이다(닫힌 쪽). 파일을 고치거나 치운 뒤 다시 띄워야 한다(표는 뜰 때만 만든다).
