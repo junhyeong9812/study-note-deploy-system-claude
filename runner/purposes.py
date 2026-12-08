@@ -26,4 +26,7 @@ PURPOSES: dict = {
     "analysis": Purpose(name="analysis", model="sonnet", timeout_seconds=240,
                         max_prompt_characters=60_000, max_answer_characters=20_000, output_format="json",
                         answer_schema=ANALYSIS_ANSWER_SCHEMA),
+    # 채점 제안 — 값은 chat 과 같고 이름만 다르다(한도를 chat 과 따로 세려고)
+    "grading": Purpose(name="grading", model="sonnet", timeout_seconds=120,
+                       max_prompt_characters=60_000, max_answer_characters=20_000, output_format="json"),
 }
