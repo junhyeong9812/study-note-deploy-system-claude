@@ -40,7 +40,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 { "success": false, "error": { "code": "limit_reached", "scope": "total", "window": "hour", "limit": 10 } }
 
 // PUT /limits — 칸 넷 모두 필요하고 purposes 에는 용도 표의 이름이 모두 있어야 한다(빠지거나 남으면 422 invalid_limits). 상한은 0~1000 의 정수, changed_by 는 앞뒤 공백을 뺀 1~200자(줄바꿈 · 탭 없음)
-{ "enabled": true, "total": { "per_day": 330, "per_hour": 70 },
+{ "enabled": true, "total": { "per_day": 360, "per_hour": 80 },
   "purposes": { "chat": { "per_day": 30, "per_hour": 10 }, "analysis": { "per_day": 30, "per_hour": 10 },
                 "grading": { "per_day": 300, "per_hour": 60 } },
   "changed_by": "admin:<계정>" }
@@ -122,7 +122,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 ### 사용량과 상한
 
-- 장부: SQLite 파일 하나(`CLAUDE_RUNNER_LEDGER_PATH`, 컨테이너에서는 볼륨의 `/data/claude-runner.sqlite3`) — 표 `calls`(호출마다 한 줄) · `limits`(전체와 용도별의 하루 · 한 시간) · `limit_settings`(켬/끔 · 바꾼 시각 · 사람). 프롬프트 · 답 · 비밀값은 적지 않는다. 표와 처음 상한(전체 하루 330 · 한 시간 70, `grading` 300 · 60, 나머지 용도 30 · 10, 켬)은 뜰 때 한 번 만든다 — 이미 있는 줄은 그대로 두고 빠진 줄만 더한다. 그래서 `grading` 이 생기기 전의 장부로 뜨면 `grading` 의 줄(300 · 60)만 더해지고 전체는 옛 값(30 · 10 이면 그대로)이다 — 전체를 올리려면 `PUT /limits` 로 바꾼다.
+- 장부: SQLite 파일 하나(`CLAUDE_RUNNER_LEDGER_PATH`, 컨테이너에서는 볼륨의 `/data/claude-runner.sqlite3`) — 표 `calls`(호출마다 한 줄) · `limits`(전체와 용도별의 하루 · 한 시간) · `limit_settings`(켬/끔 · 바꾼 시각 · 사람). 프롬프트 · 답 · 비밀값은 적지 않는다. 표와 처음 상한(전체 하루 360 · 한 시간 80 — 용도별 몫의 합 이상, `grading` 300 · 60, 나머지 용도 30 · 10, 켬)은 뜰 때 한 번 만든다 — 이미 있는 줄은 그대로 두고 빠진 줄만 더한다. 그래서 `grading` 이 생기기 전의 장부로 뜨면 `grading` 의 줄(300 · 60)만 더해지고 전체는 옛 값(30 · 10 이면 그대로)이다 — 전체를 올리려면 `PUT /limits` 로 바꾼다. 그래서 grading 을 처음 배포할 때의 차례는 러너 → `PUT /limits`(전체 360 · 80, `purposes` 에 셋 모두) → grading 을 부르는 backend 다.
 - 하루는 **서울 자정부터**, 한 시간은 **미끄러지는 60분**(꼭 60분 전의 것은 빠진다). 전체를 먼저, 그다음 용도의 몫을 본다(하루 → 한 시간 차례).
 - 세는 결과: `running` · `succeeded` · `failed` · `timed_out` · `interrupted`(실패 · 시간 초과 · 끊긴 호출도 구독 한도를 쓴다). 목록에만 남고 세지 않는 결과: `limit_reached` · `disabled`. `busy` · `token_missing`(넘겨야 했던 호출 말고) · `claude_unavailable` · 인증 · 본문 거절은 장부에 남지 않는다.
 - 길마다의 수(`paths` — API 키가 있을 때만 · 키가 없으면 칸이 없다): `claude` 를 띄운 줄을 **결과를 낸 길**(`api` · `subscription`)로 센다 — 넘긴 호출은 `subscription` 하나. 세는 결과 · 창은 위와 같다. 길의 칸(`calls.path`)이 없던 앞 판의 장부는 뜰 때 칸을 더하고, 옛 줄은 어느 길로도 세지 않는다. 뜰 때 더하지 못하면(예: 다른 연결이 잠금을 쥠) 시작 로그 `ledger=unavailable` 이 남고 `GET /usage` 는 503 `ledger_unavailable` 이며, 호출마다 줄을 적기 전에 다시 더해 본다 — 더하면 그때부터 낫고, 더하지 못하면 그 호출은 `claude` 를 부르지 않고 503 `ledger_unavailable`.
