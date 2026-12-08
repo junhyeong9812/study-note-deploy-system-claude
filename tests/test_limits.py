@@ -8,7 +8,8 @@ from datetime import datetime
 
 from tests.runner_test_case import SEOUL, SETTINGS_SECRET_HEADER, TEST_SETTINGS_SECRET, RunnerTestCase
 
-DEFAULT_LIMITS_VIEW = {"enabled": True, "total": {"per_day": 30, "per_hour": 10},
+# 전체의 기본값(330 · 70)은 용도마다의 기본값(chat 30 · 10)보다 넓다 — 기본값만으로는 chat 의 몫이 먼저 막는다
+DEFAULT_LIMITS_VIEW = {"enabled": True, "total": {"per_day": 330, "per_hour": 70},
                        "purposes": {"chat": {"per_day": 30, "per_hour": 10}},
                        "changed_at": None, "changed_by": None}
 WIDE = {"per_day": 1000, "per_hour": 1000}
@@ -27,14 +28,14 @@ class LimitEnforcementTest(RunnerTestCase):
     def test_default_hour_limit_is_ten(self):
         statuses = [self.run_claude()[0] for _ in range(10)]
         self.assertEqual(statuses, [200] * 10)
-        self.assert_limit_reached("total", "hour", 10)
+        self.assert_limit_reached("chat", "hour", 10)
         self.assertEqual(self.started_count(), 10, "상한에 닿았는데 claude 를 띄웠다")
 
     def test_default_day_limit_is_thirty(self):
         for index in range(30):
             self.assertEqual(self.run_claude()[0], 200, f"{index + 1}번째가 거절됐다")
             self.clock.advance(minutes=7)    # 최근 60분 상한(10)에 닿지 않게 벌린다 — 서울 12:00 부터 15:30 까지
-        self.assert_limit_reached("total", "day", 30)
+        self.assert_limit_reached("chat", "day", 30)
         self.assertEqual(self.started_count(), 30)
 
     def test_hour_window_slides(self):
