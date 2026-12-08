@@ -2,7 +2,7 @@
 
 - 용도 표: 모델 sonnet · 시간 상한 120초 · 프롬프트 6만 자 · 답 2만 자 · 출력 꼴 json(글의 답 — chat 과 같은 응답 꼴
   `text` · `truncated`, 답의 스키마 없음). 인자는 chat 의 고정 인자 그대로.
-- 한도: 처음 만든 장부는 전체 하루 330 · 시간당 70, chat · analysis 는 30 · 10 그대로, grading 은 300 · 60.
+- 한도: 처음 만든 장부는 전체 하루 360 · 시간당 80, chat · analysis 는 30 · 10 그대로, grading 은 300 · 60.
 - 이미 있는 장부(전체 · chat · analysis 의 줄만)로 뜨면 grading 의 줄만 기본값으로 한 번 더한다 — 이미 있는 줄
   (전체의 값 포함)과 켬/끔 · 바꾼 사람 · 시각은 그대로(운영의 전체 상한은 사람이 PUT /limits 로 바꾼다).
 - grading 의 호출은 전체와 grading 의 몫에서 센다(chat 의 몫은 세지 않는다 — 그 반대도).
@@ -23,7 +23,7 @@ ADMIN_PURPOSE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 CHAT_DEFAULT = {"per_day": 30, "per_hour": 10}
 ANALYSIS_DEFAULT = {"per_day": 30, "per_hour": 10}
 GRADING_DEFAULT = {"per_day": 300, "per_hour": 60}
-TOTAL_DEFAULT = {"per_day": 330, "per_hour": 70}
+TOTAL_DEFAULT = {"per_day": 360, "per_hour": 80}
 
 
 def grading_purpose_for_tests(timeout_seconds=2.0):
@@ -123,23 +123,35 @@ class GradingFreshLedgerDefaultsTest(RunnerTestCase):
 
 
 class GradingDefaultLimitsEnforcedTest(GradingTestCase):
-    """처음 만든 장부의 기본값이 실제로 막는 자리 — grading 은 시간당 60, 그 뒤의 chat 은 전체 70 에서 막힌다."""
+    """처음 만든 장부의 기본값이 실제로 막는 자리 — 전체(시간당 80)는 몫의 합(60 + 10 + 10) 이상이다."""
     raise_limits_in_setup = False
 
-    def test_grading_hour_default_is_sixty_and_total_hour_default_is_seventy(self):
+    def assert_rejected_at(self, result, scope, window, limit):
+        self.assert_error(result, 429, "limit_reached")
+        error = result[1]["error"]
+        self.assertEqual((error["scope"], error["window"], error["limit"]), (scope, window, limit),
+                         f"막은 상한이 다르다: {error}")
+
+    def test_grading_hour_default_is_sixty(self):
         for index in range(60):
             self.assertEqual(self.grade()[0], 200, f"grading {index + 1}번째가 거절됐다")
-        result = self.grade()
-        self.assert_error(result, 429, "limit_reached")
-        self.assertEqual((result[1]["error"]["scope"], result[1]["error"]["window"], result[1]["error"]["limit"]),
-                         ("grading", "hour", 60))
+        self.assert_rejected_at(self.grade(), "grading", "hour", 60)
+
+    def test_full_grading_share_leaves_chat_and_analysis_their_whole_shares(self):
+        # chat · analysis 가 함께 읽는 출력 — 봉투의 result(chat 의 답)와 structured_output(analysis 의 답)
+        from tests.test_analysis_purpose import VALID_ANSWER, envelope
+        self.set_raw_output(envelope(result="채팅 답", structured_output=VALID_ANSWER))
+        for index in range(60):
+            self.assertEqual(self.grade()[0], 200, f"grading {index + 1}번째가 거절됐다")
         for index in range(10):
-            self.assertEqual(self.run_claude()[0], 200, f"grading 이 몫을 다 쓴 뒤 chat {index + 1}번째가 거절됐다")
-        result = self.run_claude()
-        self.assert_error(result, 429, "limit_reached")
-        self.assertEqual((result[1]["error"]["scope"], result[1]["error"]["window"], result[1]["error"]["limit"]),
-                         ("total", "hour", 70))
-        self.assertEqual(self.started_count(), 70)
+            self.assertEqual(self.run_claude()[0], 200,
+                             f"grading 이 몫을 다 쓴 뒤 chat {index + 1}번째가 거절됐다(합계에 막혔다)")
+        self.assert_rejected_at(self.run_claude(), "chat", "hour", 10)
+        for index in range(10):
+            self.assertEqual(self.run_claude(purpose="analysis")[0], 200,
+                             f"grading · chat 이 몫을 다 쓴 뒤 analysis {index + 1}번째가 거절됐다(합계에 막혔다)")
+        self.assert_rejected_at(self.run_claude(purpose="analysis"), "total", "hour", 80)
+        self.assertEqual(self.started_count(), 80)
 
 
 # --- 3. 이미 있는 장부(grading 의 줄이 없는 — 지금 운영의 꼴) ---
@@ -196,7 +208,7 @@ class GradingLedgerMigrationTest(GradingTestCase):
 
 
 class GradingLedgerWithOldDefaultTotalTest(GradingTestCase):
-    """손대지 않은 앞 판의 장부(전체도 옛 기본값 30 · 10, 바꾼 사람 없음) — 전체를 새 기본값 330 · 70 으로 덮어쓰지 않는다."""
+    """손대지 않은 앞 판의 장부(전체도 옛 기본값 30 · 10, 바꾼 사람 없음) — 전체를 새 기본값 360 · 80 으로 덮어쓰지 않는다."""
     raise_limits_in_setup = False
 
     def purposes_for_test(self):

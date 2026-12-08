@@ -82,7 +82,7 @@ class SettingsAuthenticationTest(RunnerTestCase):
         self.assert_all_settings_routes_rejected("wrong")
         status, payload = self.settings_request("GET", "/limits")
         self.assertEqual(status, 200)
-        self.assertEqual(payload["data"]["total"], {"per_day": 330, "per_hour": 70})
+        self.assertEqual(payload["data"]["total"], {"per_day": 360, "per_hour": 80})
 
     def test_unconfigured_settings_secret_closes_settings(self):
         self.restart_server(settings_secret="")

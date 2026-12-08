@@ -8,8 +8,8 @@ from datetime import datetime
 
 from tests.runner_test_case import SEOUL, SETTINGS_SECRET_HEADER, TEST_SETTINGS_SECRET, RunnerTestCase
 
-# 전체의 기본값(330 · 70)은 용도마다의 기본값(chat 30 · 10)보다 넓다 — 기본값만으로는 chat 의 몫이 먼저 막는다
-DEFAULT_LIMITS_VIEW = {"enabled": True, "total": {"per_day": 330, "per_hour": 70},
+# 전체의 기본값(360 · 80)은 용도마다의 기본값(chat 30 · 10)보다 넓다 — 기본값만으로는 chat 의 몫이 먼저 막는다
+DEFAULT_LIMITS_VIEW = {"enabled": True, "total": {"per_day": 360, "per_hour": 80},
                        "purposes": {"chat": {"per_day": 30, "per_hour": 10}},
                        "changed_at": None, "changed_by": None}
 WIDE = {"per_day": 1000, "per_hour": 1000}

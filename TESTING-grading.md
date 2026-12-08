@@ -12,14 +12,15 @@
 
 ## 처음 상한 (`runner/usage_ledger.py` 의 `prepare`)
 
-- 새 장부: 전체 하루 **330** · 시간당 **70**, `chat` 30 · 10, `analysis` 30 · 10, `grading` **300** · **60**, 켬, 바꾼 사람 · 시각 `null`.
-- 전체의 기본값은 서버가 아는 용도와 상관없이 330 · 70 이다(테스트가 띄우는 `chat` 하나뿐인 서버도 같다 — 아래 "고친 기존 단언").
-- 기본값만으로 grading 61번째(한 시간 안)는 429 `limit_reached`(`scope: grading` · `window: hour` · `limit: 60`), 그 뒤 chat 10건은 받고 11번째는 `scope: total` · `limit: 70`.
+- 새 장부: 전체 하루 **360** · 시간당 **80**, `chat` 30 · 10, `analysis` 30 · 10, `grading` **300** · **60**, 켬, 바꾼 사람 · 시각 `null`.
+- 전체의 기본값은 서버가 아는 용도와 상관없이 360 · 80 이다(테스트가 띄우는 `chat` 하나뿐인 서버도 같다 — 아래 "고친 기존 단언").
+- 전체의 기본값은 몫의 합(300 + 30 + 30 · 60 + 10 + 10) 이상이다 — grading 이 자기 몫을 다 써도 chat · analysis 는 자기 몫을 다 쓴다(합계에 막히지 않는다).
+- 기본값만으로 grading 61번째(한 시간 안)는 429 `limit_reached`(`scope: grading` · `window: hour` · `limit: 60`), 그 뒤 chat 10건은 받고 11번째는 `scope: chat` · `limit: 10`, analysis 10건도 받고 그다음은 `scope: total` · `limit: 80`.
 
 ## 이미 있는 장부 (grading 의 줄이 없는 — 지금 운영의 꼴)
 
 - 뜰 때 `grading` 의 줄만 기본값(300 · 60)으로 **한 번** 더한다(`INSERT OR IGNORE` 와 같은 뜻 — 다시 떠도 줄이 늘지 않고, 사람이 바꾼 grading 의 값도 되돌리지 않는다).
-- 이미 있는 줄은 그대로 — 전체(바꾼 값 50 · 15 도, 옛 기본값 30 · 10 도 330 · 70 으로 덮어쓰지 않는다) · `chat` · `analysis` · 켬/끔 · 바꾼 사람 · 시각.
+- 이미 있는 줄은 그대로 — 전체(바꾼 값 50 · 15 도, 옛 기본값 30 · 10 도 360 · 80 으로 덮어쓰지 않는다) · `chat` · `analysis` · 켬/끔 · 바꾼 사람 · 시각.
 - 옮긴 장부로 `GET /limits` 200(503 `limits_unavailable` 아님) · `GET /health` 200 `ok` · `GET /usage` 에 grading · `POST /runs` grading 200.
 
 ## 세는 자리
@@ -37,11 +38,11 @@
 | 파일 | 바꾼 것 | 까닭 |
 |---|---|---|
 | `tests/test_purposes_and_config.py` | 용도 목록 `{chat, analysis}` → `{chat, analysis, grading}`(테스트 이름도) | 용도가 늘었다 |
-| `tests/test_limits.py` | `DEFAULT_LIMITS_VIEW` 의 전체 30 · 10 → 330 · 70 | 전체의 기본값이 바뀌었다 |
-| `tests/test_limits.py` | `test_default_hour_limit_is_ten` · `test_default_day_limit_is_thirty` 가 닿는 상한 `total` → `chat` | 기본값만으로는 이제 chat 의 몫(10 · 30)이 전체(70 · 330)보다 먼저 막는다 |
-| `tests/test_authentication.py` | 거절된 PUT 뒤 전체 30 · 10 → 330 · 70 | 같은 까닭(처음 값을 본다) |
-| `tests/test_usage_ledger.py` | 처음 `/usage` 의 전체 30 · 10 → 330 · 70 | 같은 까닭 |
-| `tests/test_analysis_purpose.py` | 새 장부의 전체 30 · 10 → 330 · 70(테스트 이름 `…same_default_as_total` → `…same_default_as_chat`) | 같은 까닭 — analysis 는 30 · 10 그대로 |
+| `tests/test_limits.py` | `DEFAULT_LIMITS_VIEW` 의 전체 30 · 10 → 360 · 80 | 전체의 기본값이 바뀌었다 |
+| `tests/test_limits.py` | `test_default_hour_limit_is_ten` · `test_default_day_limit_is_thirty` 가 닿는 상한 `total` → `chat` | 기본값만으로는 이제 chat 의 몫(10 · 30)이 전체(80 · 360)보다 먼저 막는다 |
+| `tests/test_authentication.py` | 거절된 PUT 뒤 전체 30 · 10 → 360 · 80 | 같은 까닭(처음 값을 본다) |
+| `tests/test_usage_ledger.py` | 처음 `/usage` 의 전체 30 · 10 → 360 · 80 | 같은 까닭 |
+| `tests/test_analysis_purpose.py` | 새 장부의 전체 30 · 10 → 360 · 80(테스트 이름 `…same_default_as_total` → `…same_default_as_chat`) | 같은 까닭 — analysis 는 30 · 10 그대로 |
 
 ## 구현이 함께 고칠 것 (테스트 밖)
 
