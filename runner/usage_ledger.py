@@ -10,9 +10,11 @@ from contextlib import closing
 from datetime import timedelta, timezone
 
 SEOUL = timezone(timedelta(hours=9))
-DEFAULT_PER_DAY = 30
-DEFAULT_PER_HOUR = 10
 TOTAL_SCOPE = "total"
+# 처음 상한(하루 · 시간당) — 표에 없는 용도는 DEFAULT_LIMIT. 전체는 서버가 아는 용도와 상관없이 같은 값이고
+# 몫의 합(300 + 30 + 30 · 60 + 10 + 10) 이상이다
+DEFAULT_LIMIT = (30, 10)
+DEFAULT_LIMITS = {TOTAL_SCOPE: (360, 80), "grading": (300, 60)}
 # running 도 센다 — 끝나기 전에 서버가 죽어도 그 호출은 구독 한도를 썼다(다시 뜨면 interrupted 로 고쳐 그대로 센다)
 COUNTED_RESULTS = ("running", "succeeded", "failed", "timed_out", "interrupted")
 RECENT_ROWS = 50
@@ -74,6 +76,9 @@ class UsageLedger:
     def prepare(self):
         """표를 만들고 처음 상한을 넣는다 — 뜰 때 한 번만(요청마다 하면 바꾼 상한 위에 기본값을 다시 얹을 수 있다).
 
+        이미 있는 줄은 덮어쓰지 않는다(INSERT OR IGNORE) — 용도가 늘면 그 용도의 줄만 더해지고
+        이미 있는 장부의 전체 상한은 옛 값 그대로 남는다(올리려면 PUT /limits).
+
         동시에 한 건이고 장부를 쓰는 자리는 하나라, 뜰 때 남은 running 줄은 앞서 죽은 서버의 것이다 — interrupted 로 고친다.
         """
         with self.connect() as connection, connection:
@@ -81,7 +86,7 @@ class UsageLedger:
             self.add_path_column(connection)
             for scope in [TOTAL_SCOPE, *self.purpose_names]:
                 connection.execute("INSERT OR IGNORE INTO limits (scope, per_day, per_hour) VALUES (?, ?, ?)",
-                                   (scope, DEFAULT_PER_DAY, DEFAULT_PER_HOUR))
+                                   (scope, *DEFAULT_LIMITS.get(scope, DEFAULT_LIMIT)))
             connection.execute("INSERT OR IGNORE INTO limit_settings (id, enabled) VALUES (1, 1)")
             connection.execute("UPDATE calls SET result = 'interrupted' WHERE result = 'running'")
 

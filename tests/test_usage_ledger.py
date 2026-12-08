@@ -86,7 +86,7 @@ class UsageViewTest(RunnerTestCase):
         self.assertEqual(usage["now"], "2026-11-25T12:00:00+09:00")
         self.assertEqual(usage["day_started_at"], "2026-11-25T00:00:00+09:00")
         self.assertIs(usage["enabled"], True)
-        self.assertEqual(usage["total"], {"today": 0, "last_hour": 0, "per_day": 30, "per_hour": 10})
+        self.assertEqual(usage["total"], {"today": 0, "last_hour": 0, "per_day": 360, "per_hour": 80})
         self.assertEqual(usage["purposes"], {"chat": {"today": 0, "last_hour": 0, "per_day": 30, "per_hour": 10}})
         self.assertEqual(usage["recent"], [])
 

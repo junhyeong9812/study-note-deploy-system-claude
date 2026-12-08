@@ -13,8 +13,9 @@ from tests.runner_test_case import REPOSITORY_DIRECTORY
 
 
 class PurposeTableTest(unittest.TestCase):
-    def test_purposes_are_chat_and_analysis(self):
-        self.assertEqual(set(PURPOSES), {"chat", "analysis"}, "용도는 chat 과 analysis(⑫ 12-3) 다(⑩ 은 그 조각이 더한다)")
+    def test_purposes_are_chat_analysis_and_grading(self):
+        self.assertEqual(set(PURPOSES), {"chat", "analysis", "grading"},
+                         "용도는 chat 과 analysis(⑫ 12-3) 와 grading(학습 흐름의 채점 제안) 이다")
 
     def test_purpose_names_fit_what_the_admin_reads(self):
         # 어드민은 용도의 목록을 실행 자리의 응답에서 읽고 이름의 꼴과 개수만 본다(⑪-4a)

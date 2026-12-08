@@ -331,8 +331,9 @@ class ApiKeyThroughRunnerProcessTest(ApiKeyTestCase):
     def test_key_from_the_environment_reaches_only_the_first_child(self):
         self.use_runner_process()
         wide = {"per_day": 1000, "per_hour": 1000}
-        # 별도 프로세스는 실행 자리의 용도 표 그대로다(chat · analysis)
-        self.set_limits(total=wide, chat=wide, purposes={"chat": wide, "analysis": wide})
+        # 별도 프로세스는 실행 자리의 용도 표 그대로다 — PUT /limits 는 그 용도 전부를 보내야 한다
+        from runner.purposes import PURPOSES
+        self.set_limits(total=wide, chat=wide, purposes={name: wide for name in PURPOSES})
         self.reject_api_key()
         status, payload = self.run_claude(request_id="process-1")
         self.assertEqual(status, 200, payload)
