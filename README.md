@@ -169,6 +169,12 @@ curl -s http://<BIND_ADDR>:15200/health   # {"status": "ok", …}
 - 배포는 ci-cd 가 한다(`.github/workflows/deploy.yml` — main 에 push 하면 접수): `docker build --target test` 로 테스트를 돌린 뒤 `IMAGE_TAG=<sha> docker compose up -d --no-build --no-deps claude-runner` → 헬스. 한 컨테이너라 교체하는 몇 초 동안은 답하지 않는다(무중단 배포 아님 — 장부가 파일 하나이고 동시에 한 건이라 두 자리로 띄우지 않는다).
 - 장부는 이름 있는 볼륨 `claude-runner-data` 에 있다.
 - compose 의 `init: true` — 1번 프로세스가 init 이라 고아가 된 프로세스를 거두고 정지 신호를 서버에 전한다(`docker stop` 이 10초를 기다리지 않는다).
+- PR 검사: `main` 을 향한 PR 을 열거나 새로 push 하거나 PR 의 대상 브랜치를 `main` 으로 바꾸면 `.github/workflows/pr-check.yml` 이 `docker build --target test .` 를 돈다 — 배포 때 ci-cd agent 가 도는 테스트와 같은 명령이다. 모든 PR 에서 돌고(경로 필터 없음), 같은 PR 의 새 push 는 앞선 실행을 취소한다. job 이름 `test` 가 `main` 보호 규칙의 필수 검사 이름이 되므로 바꾸면 규칙도 함께 바꾼다. 검사가 흔들려 빨강이면 그 실행의 "Re-run failed jobs" 로 다시 돌린다.
+  - 한계: `pull_request` 는 PR 이 가져온 워크플로 파일로 돈다 — PR 이 `.github/workflows/` 를 바꿨으면 초록을 그대로 믿지 말고 그 변경을 사람이 읽는다(그 PR 이 검사 자체를 바꿨을 수 있다). 병합 뒤 서버의 배포도 같은 테스트를 다시 돌고 실패하면 배포하지 않는다 — 그 테스트가 잡는 결함은 `main` 에 들어가도 운영으로는 가지 않는다.
+  - 명령은 배포 때와 같지만 기반 이미지(`python:3.12-slim`)는 러너에서 매번 새로 받는다(서버는 이미지 층의 캐시를 쓴다) — 테스트 단계는 꾸러미를 받지 않는다(표준 라이브러리의 `unittest`). 코드가 그대로인데 검사만 빨강이고 다시 돌려도 빨강이면 기반 이미지의 판이 바뀌었는지부터 본다.
+- `main` 의 보호: 저장소의 ruleset `main 보호`가 걸려 있다 — `main` 에는 PR 을 거쳐야 들어가고, 검사 `test`(GitHub Actions 가 낸 것)가 통과해야 병합된다. 승인 리뷰는 요구하지 않고 "브랜치가 최신이어야 함"도 끈다. 검사가 도는 중이거나 빨강인 PR 은 `gh pr merge` 가 거절한다.
+  - 저장소 관리자는 우회할 수 있다(`gh pr merge --admin` · 관리자의 직접 push 는 경고만 뜨고 들어간다) — 급할 때의 출구이지 평소의 길이 아니다.
+  - 보기: `gh api repos/<owner>/<repo>/rulesets` · 끄기: `gh api -X DELETE repos/<owner>/<repo>/rulesets/<id>`(다시 켜려면 같은 꼴로 새로 만든다). 워크플로 파일을 지울 때는 **규칙을 먼저 끈다** — 반대로 하면 필수 검사가 보고되지 않아 병합이 막힌다.
 
 ### 권한의 흐름 — root 로 떠서 서버가 스스로 내려간다
 
