@@ -14,6 +14,10 @@ services:
       CLAUDE_RUNNER_API_KEY: ${CLAUDE_RUNNER_API_KEY:-}   # 선택 — 비면 구독의 길만
       CLAUDE_RUNNER_LEDGER_PATH: /data/claude-runner.sqlite3   # 아래 볼륨과 짝
       CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT: ${CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT:-}   # 빈 값이면 on
+      SERVER_NAME: claude-runner
+      # 로그 중앙 큐(Redis Stream) — 비우면 표준 출력에만 남긴다. 실제 주소는 서버의 .env 에서(저장소에 IP 금지)
+      LOG_REDIS_URL: ${LOG_REDIS_URL:-}
+      LOG_STREAM: ${LOG_STREAM:-logs}
     ports:
       - "${BIND_ADDR:?set-in-env}:15200:15200"   # LAN 에만 연다 — backend 와 어드민 서버가 부른다
     volumes:

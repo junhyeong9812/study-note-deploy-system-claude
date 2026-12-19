@@ -139,6 +139,8 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 헬스의 상태가 바뀔 때만 그 호출의 `run` 줄 뒤에 한 줄 — 이어지는 실패가 3 에 닿은 호출은 `요청ID:claude-runner:health claude_failing consecutive_failures=3`, 3 이상에서 성공한 호출은 `요청ID:claude-runner:health recovered after=<풀리기 전의 수>`. 4번째 이후의 실패 · 3 에 닿지 않은 채의 성공 · 헬스 요청은 줄을 쓰지 않는다.
 
+`LOG_REDIS_URL` 이 있으면 위의 줄을 모두 같은 글자 그대로 Redis Stream 에도 넣는다 — `XADD <LOG_STREAM> MAXLEN ~ 10000 * level <수준> line <줄>`(수준: `run` 은 성공이면 `info` · 그 밖은 `warning`, `health claude_failing` · 시작의 `ledger_owner=unchanged` · `dumpable=unchanged` 는 `warning`, `internal_error` · `handler_error` · 시작의 `ledger=unavailable` 은 `error`, 나머지는 `info`). 표준 출력에 없는 것은 싣지 않는다. 보내기의 실패는 무해하다 — 연결 · 쓰기 · 응답 읽기마다 0.3초의 시간 제한, 실패하면 30초 동안 보내지 않고, 오류는 삼킨다(줄은 표준 출력에는 남는다).
+
 ## 환경 변수
 
 | 이름 | 기본 | 뜻 |
@@ -153,6 +155,9 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 | `CLAUDE_RUNNER_PORT` | `15200` | 서버가 듣는 포트 — `0` 이면 빈 포트(시작 로그 `-:claude-runner:startup listening port=<실제 포트>`) |
 | `CLAUDE_RUNNER_USER_ID` · `CLAUDE_RUNNER_GROUP_ID` | `10001` | root 로 뜬 서버가 내려갈 uid · gid — 0 · 음수 · 정수가 아닌 값이면 뜨지 않는다 |
 | `CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT` | `on` | `off` 면 분석에 `--json-schema` 를 주지 않는다(인자가 `chat` 과 같아지고 답은 `result` 글에서 읽는다 — 검증은 같다). 도구를 끈 채로 스키마 인자가 동작하지 않는 `claude` 판이면 끈다 — **실제 `claude` 로 확인하지 못한 가정이다**(토큰을 둔 뒤 실제 분석에서 `invalid_answer` 만 나오면 끈다). 없거나 빈 값은 `on`, 그 밖의 값이면 뜨지 않는다. 요청의 몸으로는 바꾸지 못한다 |
+| `LOG_REDIS_URL` | (빈 글자) | 로그 중앙 큐(`redis://host:port`). 있으면 로그 줄을 표준 출력에 더해 Redis Stream 에도 넣는다(아래 "로그"). 비우면 표준 출력에만 |
+| `LOG_STREAM` | `logs` | 로그를 넣을 스트림 이름 |
+| `SERVER_NAME` | `claude-runner` | 로그 줄의 가운데 칸(서비스 이름) |
 | `BIND_ADDR` | — | compose 만 읽는다 — 포트 15200 을 열 LAN 주소 |
 
 ## 실행 · 배포
