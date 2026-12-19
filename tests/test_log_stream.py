@@ -212,6 +212,11 @@ class LogStreamTestMixin:
             self.fail(f"로그 호출이 예외를 밖으로 냈다: {outcome['error']!r}")
         return outcome["elapsed"]
 
+    def drain(self):
+        """보내기는 일꾼 스레드가 한다 — 받은 것을 보기 전에 대기열이 비고 보내던 줄이 끝나기를 기다린다."""
+        self.assertTrue(runner.server.log_stream.flush(HANG_GUARD_SECONDS),
+                        f"로그 스트림의 대기열이 {HANG_GUARD_SECONDS}초 안에 비지 않았다")
+
     def assert_paused(self, stream):
         remaining = stream.paused_until - time.monotonic()
         self.assertGreater(remaining, stream.pause_seconds - 5,
@@ -251,6 +256,7 @@ class XaddContractTest(LogStreamTestMixin, unittest.TestCase):
         message = "run 한국어가 든 줄 · 가나다"
         with contextlib.redirect_stdout(io.StringIO()) as standard_output:
             log_line("contract-1", message, "warning")
+        self.drain()
         line = f"contract-1:claude-runner:{message}"
         self.assertNotEqual(len(line), len(line.encode("utf-8")), "한국어가 든 줄이어야 길이의 단위를 가린다")
         self.assertEqual(fake_redis.received_bytes(), expected_xadd("logs", "warning", line))
@@ -272,6 +278,7 @@ class FailureDoesNotBlockTest(LogStreamTestMixin, unittest.TestCase):
         standard_output = io.StringIO()
         with contextlib.redirect_stdout(standard_output):
             elapsed = self.timed_call(lambda: log_line(request_id, "run purpose=chat result=succeeded", "info"))
+        self.drain()
         self.assertEqual(standard_output.getvalue(), f"{request_id}:claude-runner:run purpose=chat result=succeeded\n",
                          "보내기가 실패하자 표준 출력의 줄이 달라졌다")
         return elapsed
@@ -379,6 +386,7 @@ class ConcurrentLinesTest(LogStreamTestMixin, unittest.TestCase):
                 log_line(f"thread-{thread_index}-{line_index}", f"run 줄 {thread_index} {line_index} " + "가" * 200)
 
         self.run_threads(work)
+        self.drain()
         expected = sorted(f"thread-{thread_index}-{line_index}:claude-runner:run 줄 {thread_index} {line_index} "
                           + "가" * 200
                           for thread_index in range(self.THREADS) for line_index in range(self.LINES_PER_THREAD))
@@ -397,10 +405,114 @@ class ConcurrentLinesTest(LogStreamTestMixin, unittest.TestCase):
         self.assertLess(max(elapsed), CALL_BOUND_SECONDS, f"스레드마다 걸린 초: {elapsed}")
         self.assertLess(wall, CALL_BOUND_SECONDS,
                         f"함께 남긴 로그가 차례로 기다렸다(전체 {wall:.2f}초, 스레드마다 {elapsed})")
+        self.drain()
         before = fake_redis.connection_count()
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertLess(self.timed_call(lambda: log_line("after", "run x")), TIMEOUT_SECONDS / 2)
         self.assertEqual(fake_redis.connection_count(), before, "실패 뒤 쉬는 동안에 다시 연결했다")
+
+
+class QueuedSendingTest(LogStreamTestMixin, unittest.TestCase):
+    """로그를 남기는 스레드는 보내기를 기다리지 않는다 — 줄을 대기열에 넣고 곧 돌아오고, 보내기는 일꾼 스레드 하나가 한다."""
+
+    def test_이름_풀이가_느려도_log_line_은_곧_돌아온다(self):
+        original_getaddrinfo = socket.getaddrinfo
+        resolving = threading.Event()
+
+        def slow_getaddrinfo(*arguments, **keywords):
+            resolving.set()
+            time.sleep(2.0)
+            return original_getaddrinfo(*arguments, **keywords)
+
+        self.install_stream(("slow-name.invalid", 6379))
+        with mock.patch.object(socket, "getaddrinfo", slow_getaddrinfo), contextlib.redirect_stdout(io.StringIO()):
+            first = self.timed_call(lambda: log_line("slow-name-1", "run x", "info"))
+            self.assertTrue(resolving.wait(HANG_GUARD_SECONDS), "이름 풀이를 거치지 않았다(준비가 틀렸다)")
+            # 일꾼이 이름 풀이에 붙잡혀 있는 동안 남기는 줄
+            second = self.timed_call(lambda: log_line("slow-name-2", "run x", "info"))
+        self.assertLess(first, TIMEOUT_SECONDS / 2, "이름 풀이를 로그를 남기는 스레드가 기다렸다")
+        self.assertLess(second, TIMEOUT_SECONDS / 2, "일꾼이 이름 풀이 중일 때 로그를 남기는 스레드가 기다렸다")
+
+    def test_대기열이_차면_그_줄은_버리고_막지_않는다(self):
+        fake_redis = self.install_fake_redis()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        fake_redis.before_reply = lambda arguments: release.wait(HANG_GUARD_SECONDS)
+        stream = self.install_stream(fake_redis.address)
+        stream.timeout_seconds = HANG_GUARD_SECONDS + 1     # 붙잡힌 일꾼이 시간 제한으로 먼저 풀리지 않게
+        stream.queue_size = 2
+        standard_output = io.StringIO()
+        with contextlib.redirect_stdout(standard_output):
+            log_line("queued-0", "run x")
+            self.assertTrue(fake_redis.wait_for(lambda: len(fake_redis.commands) >= 1),
+                            "첫 줄이 가짜 Redis 에 닿지 않았다(준비가 틀렸다)")
+            # 일꾼은 첫 줄의 답을 기다린다 — 대기열에는 둘만 들어가고 나머지는 버린다
+            elapsed = self.timed_call(lambda: [log_line(f"queued-{index}", "run x") for index in range(1, 11)])
+        self.assertLess(elapsed, TIMEOUT_SECONDS / 2, "대기열이 찼을 때 로그를 남기는 스레드가 기다렸다")
+        self.assertEqual(len(standard_output.getvalue().splitlines()), 11, "버린 줄이 표준 출력에서도 빠졌다")
+        release.set()
+        self.drain()
+        self.assertEqual([line for _, line in fake_redis.entries()],
+                         [f"queued-{index}:claude-runner:run x" for index in range(3)],
+                         "대기열의 한도를 넘은 줄을 보냈거나, 한도 안의 줄을 보내지 않았다")
+
+    def test_보내기가_예외를_내도_일꾼은_죽지_않고_다음_줄을_보낸다(self):
+        fake_redis = self.install_fake_redis()
+        stream = self.install_stream(fake_redis.address)
+        original_send = stream.send
+        sent_lines = []
+
+        def send_raising_once(level, line):
+            sent_lines.append(line)
+            if len(sent_lines) == 1:
+                raise RuntimeError("send failed")
+            original_send(level, line)
+
+        stream.send = send_raising_once
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            log_line("raise-1", "run x")
+            self.drain()
+            log_line("raise-2", "run x")
+            self.drain()
+        self.assertEqual(fake_redis.entries(), [("info", "raise-2:claude-runner:run x")],
+                         "예외 뒤의 줄이 스트림에 가지 않았다 — 일꾼이 조용히 멈췄다")
+
+
+class RunSlotNotHeldByLogTest(LogStreamTestMixin, RunnerTestCase):
+    """run 줄은 run 자리를 쥔 채 남긴다 — Redis 가 느려도(시간 제한 안) 그 때문에 자리가 더 잡혀 있지 않다."""
+
+    def test_claude_가_끝난_뒤_곧바로_온_다음_호출은_busy_를_받지_않는다(self):
+        fake_redis = self.install_fake_redis()
+        stream = self.install_stream(fake_redis.address)
+        stream.timeout_seconds = 0.3        # 운영의 값
+        run_line_arrived, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_for_first_run_line(arguments):
+            if b"slow-a:claude-runner:run " in arguments[9]:
+                run_line_arrived.set()
+                release.wait(0.25)          # 시간 제한(0.3)보다 짧게 — 실패가 아니라 느린 Redis
+
+        fake_redis.before_reply = slow_for_first_run_line
+        self.set_mode("json")
+        outcome = {}
+        with self.captured_output():
+            first = threading.Thread(target=lambda: outcome.setdefault("a", self.run_claude(request_id="slow-a")),
+                                     daemon=True)
+            first.start()
+            self.assertTrue(run_line_arrived.wait(HANG_GUARD_SECONDS), "A 의 run 줄이 스트림에 가지 않았다(준비가 틀렸다)")
+            # A 의 run 줄이 느린 Redis 에 머무는 동안 — run 자리는 곧 놓여야 한다
+            deadline = time.monotonic() + 0.2
+            while self.http_server.run_lock.locked() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            held = self.http_server.run_lock.locked()
+            second = self.run_claude(request_id="slow-b")
+            release.set()
+            first.join(HANG_GUARD_SECONDS)
+            self.drain()
+        self.assertFalse(held, "run 줄을 느린 Redis 에 보내는 동안 run 자리가 잡혀 있다")
+        self.assertEqual(second[0], 200, f"claude 가 끝난 뒤 곧바로 온 다음 호출이 성공하지 않았다: {second}")
+        self.assertEqual(outcome["a"][0], 200)
 
 
 class RequestPathLogStreamTest(LogStreamTestMixin, RunnerTestCase):
@@ -422,6 +534,7 @@ class RequestPathLogStreamTest(LogStreamTestMixin, RunnerTestCase):
     def test_실제_요청의_줄이_표준_출력의_줄과_같게_스트림에_가고_파서의_꼴에_맞는다(self):
         with self.captured_output() as (standard_output, standard_error):
             self.run_mixed_requests("path")
+        self.drain()
         printed = standard_output.getvalue().splitlines()
         sent = [line for _, line in self.fake_redis.entries()]
         self.assertEqual(sent, printed, "스트림에 간 줄이 표준 출력의 줄과 다르다")
@@ -449,6 +562,7 @@ class RequestPathLogStreamTest(LogStreamTestMixin, RunnerTestCase):
             self.json_request("POST", "/runs", {"purpose": "chat", "prompt": prompt},
                               {CALL_SECRET_HEADER: "wrong-secret", "Authorization": authorization})
             self.set_limits(total=WIDE_LIMITS, chat=WIDE_LIMITS)
+        self.drain()
         received = self.fake_redis.received_bytes()
         run_lines = [line for _, line in self.fake_redis.entries() if ":claude-runner:run " in line]
         self.assertGreaterEqual(len(run_lines), 5, f"요청의 run 줄이 스트림에 다 가지 않았다(대조가 비었다): {run_lines}")
@@ -468,6 +582,7 @@ class RequestPathLogStreamTest(LogStreamTestMixin, RunnerTestCase):
 
         with self.captured_output() as (output_with_stream, _):
             self.run_mixed_requests("same")
+        self.drain()
         self.install_stream(LogStream.from_environment({"LOG_REDIS_URL": ""}).address)
         self.assertIsNone(runner.server.log_stream.address)
         with mock.patch.object(runner.server.socket, "create_connection",
@@ -578,6 +693,7 @@ class LogLevelTableTest(LogStreamTestMixin, RunnerTestCase):
                 self.fake_redis.clear()
                 with self.captured_output():
                     trigger()
+                self.drain()
                 matching = [entry for entry in self.fake_redis.entries() if entry[1].startswith(line_head)]
                 self.assertEqual(len(matching), 1,
                                  f"'{line_head}' 로 시작하는 줄이 하나가 아니다: {self.fake_redis.entries()}")
