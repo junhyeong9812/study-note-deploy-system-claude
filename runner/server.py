@@ -61,16 +61,31 @@ def failure(code, **details):
     return {"success": False, "error": {"code": code, **details}}
 
 
-def redis_address(raw_url):
-    """LOG_REDIS_URL 꼴(redis://host:port)에서 (host, port). 비었거나 해석할 수 없으면 None — 보내지 않는다."""
+def read_redis_url(raw_url):
+    """LOG_REDIS_URL 을 읽는다 — (주소, 문제의 종류).
+    redis://host 또는 redis://host:port 만 쓴다(포트가 없으면 6379) → ((host, port), None). 비었으면 (None, None).
+    그 밖의 꼴(스킴 · 인증 · DB 번호 · 호스트 · 포트)은 보내지 않는다 → (None, 종류) — 종류는 닫힌 낱말이고 주소의 글자는 싣지 않는다."""
     if not raw_url:
-        return None
+        return None, None
     try:
         parts = urlsplit(raw_url)
-        host, port = parts.hostname, parts.port or 6379
     except ValueError:
-        return None
-    return (host, port) if host else None
+        return None, "unreadable"
+    if parts.scheme != "redis":
+        return None, "scheme"
+    if parts.username is not None or parts.password is not None:
+        return None, "credentials"
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None, "database"
+    if not parts.hostname:
+        return None, "host"
+    try:
+        port = parts.port
+    except ValueError:
+        return None, "port"
+    if port == 0:
+        return None, "port"
+    return (parts.hostname, 6379 if port is None else port), None
 
 
 def resp_array(*parts):
@@ -91,9 +106,11 @@ class LogStream:
     # 프로세스가 끝날 때 대기열을 비우며 기다리는 최대 초 — 시작에 실패해 곧 끝나는 길의 줄도 스트림에 닿게
     exit_flush_seconds = 1.0
 
-    def __init__(self, address, stream):
+    def __init__(self, address, stream, address_problem=None):
         self.address = address      # (host, port) — None 이면 보내지 않는다(일꾼 · 대기열도 없다)
         self.stream = stream
+        # LOG_REDIS_URL 이 있는데 쓸 수 없는 꼴이면 그 종류(read_redis_url) — 뜰 때 한 줄로 알린다
+        self.address_problem = address_problem
         self.paused_until = 0.0     # time.monotonic() 기준 — 일꾼 스레드만 읽고 쓴다
         self.condition = threading.Condition()
         self.pending = collections.deque()
@@ -104,7 +121,8 @@ class LogStream:
 
     @classmethod
     def from_environment(cls, environment):
-        return cls(redis_address(environment.get("LOG_REDIS_URL", "")), environment.get("LOG_STREAM") or "logs")
+        address, address_problem = read_redis_url(environment.get("LOG_REDIS_URL", ""))
+        return cls(address, environment.get("LOG_STREAM") or "logs", address_problem)
 
     def enqueue(self, level, line):
         if self.address is None:
@@ -144,10 +162,11 @@ class LogStream:
                 connection.sendall(resp_array("XADD", self.stream, "MAXLEN", "~", "10000", "*",
                                               "level", level, "line", line))
                 reply = connection.recv(128)
-            if not reply or reply.startswith(b"-"):
+            # XADD 의 정상 응답(스트림 ID 의 bulk string)만 성공 — 끊김 · 오류 응답 · Redis 가 아닌 답은 실패로 센다
+            if not reply.startswith(b"$"):
                 raise OSError("log stream rejected")
         except Exception:
-            # 닿지 않음 · 느림 · 끊김 · 응답 없음 · 오류 응답 — 쉬었다가 다시 해 본다
+            # 닿지 않음 · 느림 · 끊김 · 응답 없음 · 정상이 아닌 응답 — 쉬었다가 다시 해 본다
             self.paused_until = time.monotonic() + self.pause_seconds
 
 
