@@ -5,7 +5,7 @@ import os
 
 from runner.config import RunnerConfig
 from runner.privileges import drop_privileges, home_directory, own_ledger_directory
-from runner.server import SERVER_NAME, create_server
+from runner.server import create_server, log_line
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 15200
@@ -31,18 +31,18 @@ def main():
         own_ledger_directory(config.ledger_path, config.run_as_user_id, config.run_as_group_id)
     except OSError:
         # 뜨기는 뜬다 — 장부를 쓸 수 없으면 헬스가 503 이고 모든 호출을 503 으로 닫는다
-        print(f"-:{SERVER_NAME}:startup ledger_owner=unchanged", flush=True)
+        log_line("-", "startup ledger_owner=unchanged", "warning")
     drop_privileges(config.run_as_user_id, config.run_as_group_id)
     if started_as_root:
         # 이미지에 USER 가 없어 HOME 이 /root 로 남는다 — claude 가 넘겨받을 HOME 을 내려간 사용자의 것으로
         os.environ["HOME"] = home_directory(config.run_as_user_id)
     if not make_undumpable():
-        print(f"-:{SERVER_NAME}:startup dumpable=unchanged", flush=True)
+        log_line("-", "startup dumpable=unchanged", "warning")
     host = os.environ.get("CLAUDE_RUNNER_HOST") or DEFAULT_HOST
     port = int(os.environ.get("CLAUDE_RUNNER_PORT") or DEFAULT_PORT)
     server = create_server((host, port), config)
     # 포트 0 이면 운영 체제가 고른 빈 포트 — 실제로 연 포트를 적는다
-    print(f"-:{SERVER_NAME}:startup listening port={server.server_address[1]}", flush=True)
+    log_line("-", f"startup listening port={server.server_address[1]}")
     server.serve_forever()
 
 

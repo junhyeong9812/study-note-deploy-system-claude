@@ -19,11 +19,12 @@ import time
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from runner.claude_process import API_KEY_ENVIRONMENT_NAME, TOKEN_ENVIRONMENT_NAME, ClaudeResult, run_claude
 from runner.usage_ledger import LedgerUnavailable, LimitsUnavailable, UsageLedger
 
-SERVER_NAME = "claude-runner"
+SERVER_NAME = os.environ.get("SERVER_NAME") or "claude-runner"
 CALL_SECRET_HEADER = "X-Claude-Runner-Secret"
 SETTINGS_SECRET_HEADER = "X-Claude-Runner-Settings-Secret"
 # 6만 자의 한글 프롬프트를 \u 꼴로 실은 본문(약 360KB)이 들어가는 크기
@@ -58,6 +59,71 @@ def failure(code, **details):
     return {"success": False, "error": {"code": code, **details}}
 
 
+def redis_address(raw_url):
+    """LOG_REDIS_URL 꼴(redis://host:port)에서 (host, port). 비었거나 해석할 수 없으면 None — 보내지 않는다."""
+    if not raw_url:
+        return None
+    try:
+        parts = urlsplit(raw_url)
+        host, port = parts.hostname, parts.port or 6379
+    except ValueError:
+        return None
+    return (host, port) if host else None
+
+
+def resp_array(*parts):
+    encoded = [part.encode("utf-8") for part in parts]
+    return b"*%d\r\n" % len(encoded) + b"".join(b"$%d\r\n%s\r\n" % (len(part), part) for part in encoded)
+
+
+class LogStream:
+    """로그 줄을 Redis Stream 에 넣는다(XADD) — 외부 클라이언트 없이 RESP 를 직접 쓴다.
+    실패는 무해: 연결 · 쓰기 · 응답 읽기마다 짧은 시간 제한, 실패하면 한동안 쉬고, 오류는 모두 삼킨다
+    (로그 때문에 요청을 처리하는 스레드가 멈추거나 늦어지지 않게). 잠금은 쉼의 상태만 지킨다 — 소켓을 다루는 동안 잡지 않는다."""
+
+    timeout_seconds = 0.3
+    pause_seconds = 30
+
+    def __init__(self, address, stream):
+        self.address = address      # (host, port) — None 이면 보내지 않는다
+        self.stream = stream
+        self.pause_lock = threading.Lock()
+        self.paused_until = 0.0     # time.monotonic() 기준
+
+    @classmethod
+    def from_environment(cls, environment):
+        return cls(redis_address(environment.get("LOG_REDIS_URL", "")), environment.get("LOG_STREAM") or "logs")
+
+    def send(self, level, line):
+        if self.address is None:
+            return
+        with self.pause_lock:
+            if time.monotonic() < self.paused_until:
+                return
+        try:
+            # 단순화: 이름 풀이(getaddrinfo)에는 시간 제한이 걸리지 않는다, 이름 풀이가 느린 망에 두게 되면 주소를 IP 로 준다
+            with socket.create_connection(self.address, timeout=self.timeout_seconds) as connection:
+                connection.sendall(resp_array("XADD", self.stream, "MAXLEN", "~", "10000", "*",
+                                              "level", level, "line", line))
+                reply = connection.recv(128)
+            if not reply or reply.startswith(b"-"):
+                raise OSError("log stream rejected")
+        except Exception:
+            # 닿지 않음 · 느림 · 끊김 · 응답 없음 · 오류 응답 — 쉬었다가 다시 해 본다
+            with self.pause_lock:
+                self.paused_until = time.monotonic() + self.pause_seconds
+
+
+log_stream = LogStream.from_environment(os.environ)
+
+
+def log_line(request_id, message, level="info"):
+    """로그 한 줄 — 표준 출력에 `요청ID:SERVER_NAME:내용` 그대로, 같은 줄을 로그 스트림에도. level: info · warning · error."""
+    line = f"{request_id}:{SERVER_NAME}:{message}"
+    print(line, flush=True)
+    log_stream.send(level, line)
+
+
 def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note=None, error_code=None,
             path=None, fallback=None):
     # 프롬프트 · 답 · 오류 글은 적지 않는다 — 요청 ID · 용도 · 결과 · 실패의 코드(고정 낱말) · 걸린 시간 · 사용량의 수 ·
@@ -75,12 +141,12 @@ def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note
         fields.append(f"fallback={fallback}")
     if note:
         fields.append(note)
-    print(f"{request_id}:{SERVER_NAME}:run {' '.join(fields)}", flush=True)
+    log_line(request_id, f"run {' '.join(fields)}", "info" if result == "succeeded" else "warning")
 
 
 def log_internal_error(request_id, path, error):
     # 예외의 글에는 환경 · 경로가 섞일 수 있다 — 종류의 이름만
-    print(f"{request_id}:{SERVER_NAME}:internal_error path={path} type={type(error).__name__}", flush=True)
+    log_line(request_id, f"internal_error path={path} type={type(error).__name__}", "error")
 
 
 def resolve_claude_path(claude_path):
@@ -205,7 +271,7 @@ class RunnerHandler(BaseHTTPRequestHandler):
         except OSError:
             # 응답을 받기 전에 클라이언트가 끊었다 — traceback 대신 한 줄
             self.close_connection = True
-            print(f"{self.request_id}:{SERVER_NAME}:client_disconnected", flush=True)
+            log_line(self.request_id, "client_disconnected")
 
     def log_message(self, *arguments):
         pass
@@ -479,13 +545,12 @@ class RunnerServer(ThreadingHTTPServer):
                 self.consecutive_failures += 1
                 reached = self.consecutive_failures == FAILING_THRESHOLD
             if reached:
-                print(f"{request_id}:{SERVER_NAME}:health claude_failing consecutive_failures={FAILING_THRESHOLD}",
-                      flush=True)
+                log_line(request_id, f"health claude_failing consecutive_failures={FAILING_THRESHOLD}", "warning")
         elif error_code is None:
             with self.failures_lock:
                 previous, self.consecutive_failures = self.consecutive_failures, 0
             if previous >= FAILING_THRESHOLD:
-                print(f"{request_id}:{SERVER_NAME}:health recovered after={previous}", flush=True)
+                log_line(request_id, f"health recovered after={previous}")
 
     def start_api_cooling(self):
         with self.api_path_lock:
@@ -505,9 +570,9 @@ class RunnerServer(ThreadingHTTPServer):
         # 기본은 표준 오류에 traceback 을 쓴다 — 예외 글에 경로 · 환경이 섞일 수 있어 종류만 한 줄로 남긴다
         error = sys.exc_info()[1]
         if isinstance(error, OSError):
-            print(f"-:{SERVER_NAME}:client_disconnected", flush=True)
+            log_line("-", "client_disconnected")
         else:
-            print(f"-:{SERVER_NAME}:handler_error type={type(error).__name__}", flush=True)
+            log_line("-", f"handler_error type={type(error).__name__}", "error")
 
 
 def remove_leftover_directories():
@@ -522,7 +587,7 @@ def create_server(address, config, clock=None):
         ledger.prepare()
     except sqlite3.Error:
         # 뜨기는 뜬다 — 죽어서 재시작을 되풀이하는 대신, 헬스가 503 이고 모든 호출을 503 으로 닫는다
-        print(f"-:{SERVER_NAME}:startup ledger=unavailable", flush=True)
+        log_line("-", "startup ledger=unavailable", "error")
     remove_leftover_directories()
     server = RunnerServer(address, RunnerHandler)
     server.connection_lock = threading.Lock()
