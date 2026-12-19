@@ -24,7 +24,7 @@ import unittest
 from unittest import mock
 
 import runner.server
-from runner.server import LogStream, RunnerHandler, log_line, redis_address
+from runner.server import LogStream, RunnerHandler, log_line, read_redis_url
 from runner.usage_ledger import UsageLedger
 from tests.runner_test_case import (
     CALL_SECRET_HEADER, FAKE_ANSWER, REPOSITORY_DIRECTORY, STDERR_MARKER, TEST_CALL_SECRET, TEST_SETTINGS_SECRET,
@@ -33,12 +33,15 @@ from tests.runner_test_case import (
 
 # 관측 서버 LogLineParser 의 꼴(study-note-deploy-system-observe origin/main — log/LogEntry.kt) 그대로
 OBSERVE_LINE_SHAPE = re.compile(r"^([A-Za-z0-9_.-]{1,80}):([a-z0-9-]{1,40}):(.*)$", re.DOTALL)
-TIMEOUT_SECONDS = 0.2
-# 한 줄의 최악은 연결 · 쓰기 · 읽기의 시간 제한을 하나씩 다 쓰는 것 — 거기에 스케줄링의 여유
-CALL_BOUND_SECONDS = 3 * TIMEOUT_SECONDS + 0.4
+# 운영의 시간 제한(LogStream.timeout_seconds) — 테스트는 이 값을 바꾸지 않고 그대로 잰다
+TIMEOUT_SECONDS = 0.3
+# 한 줄의 최악은 연결 · 쓰기 · 읽기의 시간 제한을 하나씩 다 쓰는 것 — 거기에 바쁜 기계의 스케줄링 여유.
+# 시간 제한이 몇 초로 늘면(예: 4초) 일꾼이 실패를 알아채는 데 그만큼 걸려 이 상한을 넘는다
+CALL_BOUND_SECONDS = 3 * TIMEOUT_SECONDS + 0.6
 # 이 안에 돌아오지 않으면 걸린 것으로 본다(테스트가 멈추지 않게)
 HANG_GUARD_SECONDS = 5
-FAKE_STREAM_ID = b"+1765000000000-0\r\n"
+# XADD 의 정상 응답 — 스트림 ID 의 bulk string(RESP2)
+FAKE_STREAM_ID = b"$15\r\n1765000000000-0\r\n"
 
 
 def expected_xadd(stream, level, line):
@@ -51,7 +54,8 @@ def expected_xadd(stream, level, line):
 class FakeRedis:
     """테스트 안에서 여는 가짜 Redis — RESP 배열 명령을 읽어 모으고 정한 대로 답한다.
 
-    behavior: "reply"(스트림 ID 로 답함) · "error"(-ERR) · "silent"(읽기만 하고 답하지 않음) · "no_read"(연결만 받고 읽지 않음)
+    behavior: "reply"(스트림 ID 로 답함) · "error"(-ERR) · "http"(Redis 가 아닌 서비스의 답) · "silent"(읽기만 하고 답하지 않음) ·
+    "no_read"(연결만 받고 읽지 않음)
     before_reply: 명령을 다 읽은 뒤 답하기 전에 부르는 것(인자 목록을 받음) — 느린 Redis 를 흉내 낸다.
     """
 
@@ -128,6 +132,8 @@ class FakeRedis:
                     connection.sendall(FAKE_STREAM_ID)
                 elif self.behavior == "error":
                     connection.sendall(b"-ERR fake failure\r\n")
+                elif self.behavior == "http":
+                    connection.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
         except (OSError, ValueError):
             return
         finally:
@@ -185,7 +191,6 @@ class LogStreamTestMixin:
 
     def install_stream(self, address, stream_name="logs"):
         stream = LogStream(address, stream_name)
-        stream.timeout_seconds = TIMEOUT_SECONDS
         patcher = mock.patch.object(runner.server, "log_stream", stream)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -217,27 +222,44 @@ class LogStreamTestMixin:
         self.assertTrue(runner.server.log_stream.flush(HANG_GUARD_SECONDS),
                         f"로그 스트림의 대기열이 {HANG_GUARD_SECONDS}초 안에 비지 않았다")
 
-    def assert_paused(self, stream):
+    def assert_paused(self, stream, started=None):
+        """쉬고 있다 — started(줄을 남긴 때)를 주면 일꾼이 실패를 알아채 쉼에 든 때가 시간 제한의 몇 배 안인지도 본다."""
         remaining = stream.paused_until - time.monotonic()
         self.assertGreater(remaining, stream.pause_seconds - 5,
                            f"실패 뒤 쉬지 않는다(남은 쉼 {remaining:.2f}초, 정한 쉼 {stream.pause_seconds}초)")
+        if started is not None:
+            noticed = stream.paused_until - stream.pause_seconds - started
+            self.assertLess(noticed, CALL_BOUND_SECONDS,
+                            f"일꾼이 실패를 알아채는 데 {noticed:.2f}초 — 보내기의 시간 제한이 너무 길다")
+
+
+# (LOG_REDIS_URL, 보낼 주소, 문제의 종류) — 주소가 있는데 쓸 수 없으면 보내지 않고 종류를 남긴다
+ADDRESS_TABLE = [
+    ("redis://redis-host:6390", ("redis-host", 6390), None),
+    ("redis://redis-host", ("redis-host", 6379), None),
+    ("redis://redis-host:6390/", ("redis-host", 6390), None),
+    ("", None, None),
+    (None, None, None),
+    ("redis-host:6379", None, "scheme"),
+    ("rediss://redis-host:6379", None, "scheme"),
+    ("redis://:PASSWORD-MARKER@redis-host:6379", None, "credentials"),
+    ("redis://user-name:PASSWORD-MARKER@redis-host:6379", None, "credentials"),
+    ("redis://redis-host:6379/2", None, "database"),
+    ("redis://127.0.0.1:6379/0", None, "database"),
+    ("redis://", None, "host"),
+    ("redis://redis-host:0", None, "port"),
+    ("redis://redis-host:not-a-port", None, "port"),
+    ("redis://redis-host:99999", None, "port"),
+]
 
 
 class RedisAddressTest(unittest.TestCase):
-    def test_주소의_꼴에서_호스트와_포트를_읽고_읽을_수_없으면_보내지_않는다(self):
-        table = [
-            ("redis://redis-host:6390", ("redis-host", 6390)),
-            ("redis://redis-host", ("redis-host", 6379)),
-            ("redis://127.0.0.1:6379/0", ("127.0.0.1", 6379)),
-            ("", None),
-            (None, None),
-            ("redis://", None),
-            ("redis://redis-host:not-a-port", None),
-            ("redis://redis-host:99999", None),
-        ]
-        for raw_url, expected in table:
+    def test_redis_호스트_포트의_꼴만_쓰고_그_밖은_보내지_않고_종류를_남긴다(self):
+        for raw_url, expected_address, expected_problem in ADDRESS_TABLE:
             with self.subTest(raw_url=raw_url):
-                self.assertEqual(redis_address(raw_url), expected)
+                self.assertEqual(read_redis_url(raw_url), (expected_address, expected_problem))
+                stream = LogStream.from_environment({} if raw_url is None else {"LOG_REDIS_URL": raw_url})
+                self.assertEqual((stream.address, stream.address_problem), (expected_address, expected_problem))
 
     def test_환경에서_주소와_스트림_이름을_읽는다(self):
         self.assertIsNone(LogStream.from_environment({}).address, "LOG_REDIS_URL 이 없는데 보낼 주소가 있다")
@@ -247,6 +269,40 @@ class RedisAddressTest(unittest.TestCase):
         self.assertEqual((default.address, default.stream), (("redis-host", 6379), "logs"))
         custom = LogStream.from_environment({"LOG_REDIS_URL": "redis://redis-host:6379", "LOG_STREAM": "other-logs"})
         self.assertEqual(custom.stream, "other-logs")
+
+
+class StartupAddressWarningTest(LogStreamTestMixin, unittest.TestCase):
+    """쓸 수 없는 LOG_REDIS_URL 은 뜰 때 경고 한 줄 — 주소의 글자 없이 종류만. 비었으면 아무 줄도 없다."""
+
+    def startup_lines(self, raw_url):
+        import runner.__main__ as entry
+        from runner.config import RunnerConfig
+        stream = LogStream.from_environment({"LOG_REDIS_URL": raw_url})
+        fake_server = types.SimpleNamespace(server_address=("127.0.0.1", 4321), serve_forever=lambda: None)
+        standard_output = io.StringIO()
+        with mock.patch.object(entry, "log_stream", stream), \
+                mock.patch.object(entry.RunnerConfig, "from_environment", return_value=RunnerConfig.from_environment({})), \
+                mock.patch.object(entry, "own_ledger_directory"), mock.patch.object(entry, "drop_privileges"), \
+                mock.patch.object(entry, "make_undumpable", return_value=True), \
+                mock.patch.object(entry, "create_server", return_value=fake_server), \
+                contextlib.redirect_stdout(standard_output):
+            entry.main()
+        return standard_output.getvalue().splitlines()
+
+    def test_꼴마다_경고_줄은_쓸_수_없을_때만_정확히_한_번이고_주소의_글자가_없다(self):
+        for raw_url, expected_address, expected_problem in ADDRESS_TABLE:
+            if raw_url is None:
+                continue
+            with self.subTest(raw_url=raw_url):
+                lines = self.startup_lines(raw_url)
+                warnings = [line for line in lines if "log_stream=" in line]
+                if expected_problem is None:
+                    self.assertEqual(warnings, [], "쓸 수 있거나 빈 주소인데 경고를 남겼다")
+                else:
+                    self.assertEqual(warnings, [f"-:claude-runner:startup log_stream=off reason={expected_problem}"])
+                for line in lines:
+                    self.assertNotIn("PASSWORD-MARKER", line, "경고 줄에 주소의 비밀번호가 실렸다")
+                    self.assertNotIn("redis-host", line, "경고 줄에 주소의 글자가 실렸다")
 
 
 class XaddContractTest(LogStreamTestMixin, unittest.TestCase):
@@ -261,6 +317,19 @@ class XaddContractTest(LogStreamTestMixin, unittest.TestCase):
         self.assertNotEqual(len(line), len(line.encode("utf-8")), "한국어가 든 줄이어야 길이의 단위를 가린다")
         self.assertEqual(fake_redis.received_bytes(), expected_xadd("logs", "warning", line))
         self.assertEqual(standard_output.getvalue(), line + "\n", "표준 출력의 줄이 달라졌다")
+
+    def test_줄바꿈이_든_줄과_긴_줄도_정상_경로로_원문_그대로_간다(self):
+        fake_redis = self.install_fake_redis()
+        self.install_stream(fake_redis.address)
+        messages = ["run 첫 줄\n둘째 줄", "run 윈도 줄바꿈\r\n다음", "run 긴 줄 " + "가나다abc" * 8000]
+        with contextlib.redirect_stdout(io.StringIO()):
+            for index, message in enumerate(messages):
+                log_line(f"special-{index}", message, "info")
+        self.drain()
+        expected = [("info", f"special-{index}:claude-runner:{message}") for index, message in enumerate(messages)]
+        self.assertGreater(len(expected[2][1].encode("utf-8")), 60_000, "긴 줄이 수십 KB 가 아니다(준비가 틀렸다)")
+        self.assertEqual(fake_redis.entries(), expected, "스트림에 간 line 칸이 원문과 다르다")
+        self.assertEqual(fake_redis.connection_count(), 3, "정상 응답인데 쉬었다")
 
     def test_스트림_이름은_LOG_STREAM_을_따른다(self):
         fake_redis = self.install_fake_redis()
@@ -285,9 +354,10 @@ class FailureDoesNotBlockTest(LogStreamTestMixin, unittest.TestCase):
 
     def test_닫힌_포트여도_곧_돌아오고_쉰다(self):
         stream = self.install_stream(("127.0.0.1", closed_port()))
+        started = time.monotonic()
         elapsed = self.log_and_time()
         self.assertLess(elapsed, CALL_BOUND_SECONDS)
-        self.assert_paused(stream)
+        self.assert_paused(stream, started)
 
     def test_연결을_받아들이지_않는_서버여도_연결의_시간_제한_안에_돌아온다(self):
         # 대기열이 0 인 듣는 소켓을 연결 하나로 채운다 — 그다음 연결은 받아들여지지 않고 SYN 이 버려진다
@@ -297,18 +367,23 @@ class FailureDoesNotBlockTest(LogStreamTestMixin, unittest.TestCase):
         listener.listen(0)
         filler = socket.create_connection(listener.getsockname(), timeout=1)
         self.addCleanup(filler.close)
+        # 준비 확인 — 다음 연결이 정말 받아들여지지 않는다(시간 제한으로 끝난다)
+        with self.assertRaises(TimeoutError, msg="듣는 소켓이 연결을 받아들인다(준비가 틀렸다)"):
+            socket.create_connection(listener.getsockname(), timeout=TIMEOUT_SECONDS).close()
         stream = self.install_stream(listener.getsockname())
+        started = time.monotonic()
         elapsed = self.log_and_time()
         self.assertLess(elapsed, CALL_BOUND_SECONDS)
-        self.assert_paused(stream)
+        self.assert_paused(stream, started)
 
     def test_답하지_않는_서버여도_읽기의_시간_제한_안에_돌아온다(self):
         fake_redis = self.install_fake_redis("silent")
         stream = self.install_stream(fake_redis.address)
+        started = time.monotonic()
         elapsed = self.log_and_time()
         self.assertLess(elapsed, CALL_BOUND_SECONDS)
         self.assertEqual(len(fake_redis.commands), 1, "답하지 않는 서버에 명령이 닿지 않았다(준비가 틀렸다)")
-        self.assert_paused(stream)
+        self.assert_paused(stream, started)
 
     def test_읽지_않는_서버에_큰_줄을_보내도_쓰기의_시간_제한_안에_돌아온다(self):
         fake_redis = self.install_fake_redis("no_read", receive_buffer_bytes=4096)
@@ -322,10 +397,21 @@ class FailureDoesNotBlockTest(LogStreamTestMixin, unittest.TestCase):
     def test_오류_응답이어도_곧_돌아오고_쉰다(self):
         fake_redis = self.install_fake_redis("error")
         stream = self.install_stream(fake_redis.address)
+        started = time.monotonic()
         elapsed = self.log_and_time()
         self.assertLess(elapsed, CALL_BOUND_SECONDS)
         self.assertEqual(len(fake_redis.commands), 1)
-        self.assert_paused(stream)
+        self.assert_paused(stream, started)
+
+    def test_Redis_가_아닌_답이면_실패로_세어_쉬고_그동안_다시_연결하지_않는다(self):
+        fake_redis = self.install_fake_redis("http")
+        stream = self.install_stream(fake_redis.address)
+        started = time.monotonic()
+        self.log_and_time("not-redis-1")
+        self.assert_paused(stream, started)
+        for index in range(3):
+            self.log_and_time(f"not-redis-{index + 2}")
+        self.assertEqual(fake_redis.connection_count(), 1, "Redis 가 아닌 답을 성공으로 세어 줄마다 연결했다")
 
     def test_쉬는_동안에는_다시_연결하지_않고_쉼이_끝나면_다시_보낸다(self):
         fake_redis = self.install_fake_redis("silent")
@@ -484,14 +570,15 @@ class RunSlotNotHeldByLogTest(LogStreamTestMixin, RunnerTestCase):
     def test_claude_가_끝난_뒤_곧바로_온_다음_호출은_busy_를_받지_않는다(self):
         fake_redis = self.install_fake_redis()
         stream = self.install_stream(fake_redis.address)
-        stream.timeout_seconds = 0.3        # 운영의 값
+        # 느리지만 실패하지 않는 Redis — 시간 제한을 넉넉히 두고, A 의 run 줄의 답을 테스트가 다 볼 때까지 붙잡는다
+        stream.timeout_seconds = HANG_GUARD_SECONDS * 2
         run_line_arrived, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
         def slow_for_first_run_line(arguments):
             if b"slow-a:claude-runner:run " in arguments[9]:
                 run_line_arrived.set()
-                release.wait(0.25)          # 시간 제한(0.3)보다 짧게 — 실패가 아니라 느린 Redis
+                release.wait(HANG_GUARD_SECONDS * 2)
 
         fake_redis.before_reply = slow_for_first_run_line
         self.set_mode("json")
@@ -501,8 +588,8 @@ class RunSlotNotHeldByLogTest(LogStreamTestMixin, RunnerTestCase):
                                      daemon=True)
             first.start()
             self.assertTrue(run_line_arrived.wait(HANG_GUARD_SECONDS), "A 의 run 줄이 스트림에 가지 않았다(준비가 틀렸다)")
-            # A 의 run 줄이 느린 Redis 에 머무는 동안 — run 자리는 곧 놓여야 한다
-            deadline = time.monotonic() + 0.2
+            # A 의 run 줄이 느린 Redis 에 붙잡혀 있는 동안 — run 자리는 놓여야 한다(로그 때문에 잡혀 있다면 끝까지 풀리지 않는다)
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while self.http_server.run_lock.locked() and time.monotonic() < deadline:
                 time.sleep(0.005)
             held = self.http_server.run_lock.locked()
