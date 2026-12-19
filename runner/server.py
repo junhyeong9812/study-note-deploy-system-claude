@@ -3,6 +3,8 @@
 봉투는 이웃 서비스와 같다: 성공 {"success": true, "data": …}, 실패 {"success": false, "error": {"code": …}}.
 헬스만 봉투 없이 답한다(docker healthcheck · 배포의 헬스 판정).
 """
+import atexit
+import collections
 import glob
 import hmac
 import json
@@ -78,30 +80,66 @@ def resp_array(*parts):
 
 class LogStream:
     """로그 줄을 Redis Stream 에 넣는다(XADD) — 외부 클라이언트 없이 RESP 를 직접 쓴다.
-    실패는 무해: 연결 · 쓰기 · 응답 읽기마다 짧은 시간 제한, 실패하면 한동안 쉬고, 오류는 모두 삼킨다
-    (로그 때문에 요청을 처리하는 스레드가 멈추거나 늦어지지 않게). 잠금은 쉼의 상태만 지킨다 — 소켓을 다루는 동안 잡지 않는다."""
+    로그를 남기는 스레드는 줄을 대기열에 넣고 곧 돌아온다(enqueue) — 보내기는 이 스트림의 일꾼 스레드 하나가 한다.
+    그래서 Redis 가 없거나 느리거나 이름 풀이가 늦어도 요청을 처리하는 스레드 · run 자리는 기다리지 않는다.
+    대기열이 차면 그 줄은 스트림에 보내지 않는다(표준 출력에는 남는다).
+    보내기의 실패는 무해: 연결 · 쓰기 · 응답 읽기마다 짧은 시간 제한, 실패하면 한동안 쉬고(그동안 온 줄은 버린다), 오류는 모두 삼킨다."""
 
     timeout_seconds = 0.3
     pause_seconds = 30
+    queue_size = 1000
+    # 프로세스가 끝날 때 대기열을 비우며 기다리는 최대 초 — 시작에 실패해 곧 끝나는 길의 줄도 스트림에 닿게
+    exit_flush_seconds = 1.0
 
     def __init__(self, address, stream):
-        self.address = address      # (host, port) — None 이면 보내지 않는다
+        self.address = address      # (host, port) — None 이면 보내지 않는다(일꾼 · 대기열도 없다)
         self.stream = stream
-        self.pause_lock = threading.Lock()
-        self.paused_until = 0.0     # time.monotonic() 기준
+        self.paused_until = 0.0     # time.monotonic() 기준 — 일꾼 스레드만 읽고 쓴다
+        self.condition = threading.Condition()
+        self.pending = collections.deque()
+        self.sending = False
+        if address is not None:
+            threading.Thread(target=self.send_pending, name="log-stream", daemon=True).start()
+            atexit.register(self.flush, self.exit_flush_seconds)
 
     @classmethod
     def from_environment(cls, environment):
         return cls(redis_address(environment.get("LOG_REDIS_URL", "")), environment.get("LOG_STREAM") or "logs")
 
-    def send(self, level, line):
+    def enqueue(self, level, line):
         if self.address is None:
             return
-        with self.pause_lock:
-            if time.monotonic() < self.paused_until:
+        with self.condition:
+            if len(self.pending) >= self.queue_size:
                 return
+            self.pending.append((level, line))
+            self.condition.notify_all()
+
+    def flush(self, seconds):
+        """대기열이 비고 보내는 중인 줄이 끝날 때까지 기다린다 — 길어야 seconds 초. 다 비웠으면 True."""
+        with self.condition:
+            return self.condition.wait_for(lambda: not self.pending and not self.sending, seconds)
+
+    def send_pending(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.pending)
+                level, line = self.pending.popleft()
+                self.sending = True
+            try:
+                self.send(level, line)
+            except Exception:
+                pass                # send 는 오류를 삼킨다 — 그래도 일꾼이 죽어 그 뒤의 줄이 조용히 멈추지 않게 한 번 더
+            finally:
+                with self.condition:
+                    self.sending = False
+                    self.condition.notify_all()
+
+    def send(self, level, line):
+        """한 줄을 곧바로 보낸다 — 일꾼 스레드에서 부른다. 쉬는 중이면 버린다."""
+        if self.address is None or time.monotonic() < self.paused_until:
+            return
         try:
-            # 단순화: 이름 풀이(getaddrinfo)에는 시간 제한이 걸리지 않는다, 이름 풀이가 느린 망에 두게 되면 주소를 IP 로 준다
             with socket.create_connection(self.address, timeout=self.timeout_seconds) as connection:
                 connection.sendall(resp_array("XADD", self.stream, "MAXLEN", "~", "10000", "*",
                                               "level", level, "line", line))
@@ -110,18 +148,17 @@ class LogStream:
                 raise OSError("log stream rejected")
         except Exception:
             # 닿지 않음 · 느림 · 끊김 · 응답 없음 · 오류 응답 — 쉬었다가 다시 해 본다
-            with self.pause_lock:
-                self.paused_until = time.monotonic() + self.pause_seconds
+            self.paused_until = time.monotonic() + self.pause_seconds
 
 
 log_stream = LogStream.from_environment(os.environ)
 
 
 def log_line(request_id, message, level="info"):
-    """로그 한 줄 — 표준 출력에 `요청ID:SERVER_NAME:내용` 그대로, 같은 줄을 로그 스트림에도. level: info · warning · error."""
+    """로그 한 줄 — 표준 출력에 `요청ID:SERVER_NAME:내용` 그대로, 같은 줄을 로그 스트림의 대기열에도. level: info · warning · error."""
     line = f"{request_id}:{SERVER_NAME}:{message}"
     print(line, flush=True)
-    log_stream.send(level, line)
+    log_stream.enqueue(level, line)
 
 
 def log_run(request_id, purpose_name, result, duration_ms=None, usage=None, note=None, error_code=None,

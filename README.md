@@ -139,7 +139,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 헬스의 상태가 바뀔 때만 그 호출의 `run` 줄 뒤에 한 줄 — 이어지는 실패가 3 에 닿은 호출은 `요청ID:claude-runner:health claude_failing consecutive_failures=3`, 3 이상에서 성공한 호출은 `요청ID:claude-runner:health recovered after=<풀리기 전의 수>`. 4번째 이후의 실패 · 3 에 닿지 않은 채의 성공 · 헬스 요청은 줄을 쓰지 않는다.
 
-`LOG_REDIS_URL` 이 있으면 위의 줄을 모두 같은 글자 그대로 Redis Stream 에도 넣는다 — `XADD <LOG_STREAM> MAXLEN ~ 10000 * level <수준> line <줄>`(수준: `run` 은 성공이면 `info` · 그 밖은 `warning`, `health claude_failing` · 시작의 `ledger_owner=unchanged` · `dumpable=unchanged` 는 `warning`, `internal_error` · `handler_error` · 시작의 `ledger=unavailable` 은 `error`, 나머지는 `info`). 표준 출력에 없는 것은 싣지 않는다. 보내기의 실패는 무해하다 — 연결 · 쓰기 · 응답 읽기마다 0.3초의 시간 제한, 실패하면 30초 동안 보내지 않고, 오류는 삼킨다(줄은 표준 출력에는 남는다).
+`LOG_REDIS_URL` 이 있으면 위의 줄을 모두 같은 글자 그대로 Redis Stream 에도 넣는다 — `XADD <LOG_STREAM> MAXLEN ~ 10000 * level <수준> line <줄>`(수준: `run` 은 성공이면 `info` · 그 밖은 `warning`, `health claude_failing` · 시작의 `ledger_owner=unchanged` · `dumpable=unchanged` 는 `warning`, `internal_error` · `handler_error` · 시작의 `ledger=unavailable` 은 `error`, 나머지는 `info`). 표준 출력에 없는 것은 싣지 않는다. 줄을 남기는 스레드(요청 처리 · run 자리)는 보내기를 기다리지 않는다 — 줄을 대기열(1000 줄)에 넣고 곧 돌아오고, 보내기는 일꾼 스레드 하나가 한다(이름 풀이도 그 스레드의 일). 대기열이 차면 그 줄은 스트림에 보내지 않는다. 보내기의 실패는 무해하다 — 연결 · 쓰기 · 응답 읽기마다 0.3초의 시간 제한, 실패하면 30초 동안 보내지 않고(그동안의 줄은 버린다), 오류는 삼킨다(줄은 표준 출력에는 남는다). 프로세스가 정상으로 끝날 때(시작에 실패한 경우 포함) 대기열을 길어야 1초 비우고 끝난다 — 신호로 죽으면 남은 줄은 가지 않는다.
 
 ## 환경 변수
 
