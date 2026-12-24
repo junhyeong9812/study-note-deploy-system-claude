@@ -2,7 +2,7 @@
 
 - 용도 표: 모델 sonnet · 시간 상한 120초 · 프롬프트 6만 자 · 답 2만 자 · 출력 꼴 json(글의 답 — chat 과 같은 응답 꼴
   `text` · `truncated`, 답의 스키마 없음). 인자는 chat 의 고정 인자 그대로.
-- 한도: 처음 만든 장부는 전체 하루 360 · 시간당 80, chat · analysis 는 30 · 10 그대로, grading 은 300 · 60.
+- 한도: 처음 만든 장부는 전체 하루 400 · 시간당 95, chat · analysis 는 30 · 10 그대로, grading 은 300 · 60.
 - 이미 있는 장부(전체 · chat · analysis 의 줄만)로 뜨면 grading 의 줄만 기본값으로 한 번 더한다 — 이미 있는 줄
   (전체의 값 포함)과 켬/끔 · 바꾼 사람 · 시각은 그대로(운영의 전체 상한은 사람이 PUT /limits 로 바꾼다).
 - grading 의 호출은 전체와 grading 의 몫에서 센다(chat 의 몫은 세지 않는다 — 그 반대도).
@@ -23,7 +23,8 @@ ADMIN_PURPOSE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 CHAT_DEFAULT = {"per_day": 30, "per_hour": 10}
 ANALYSIS_DEFAULT = {"per_day": 30, "per_hour": 10}
 GRADING_DEFAULT = {"per_day": 300, "per_hour": 60}
-TOTAL_DEFAULT = {"per_day": 360, "per_hour": 80}
+ROADMAP_DEFAULT = {"per_day": 40, "per_hour": 15}
+TOTAL_DEFAULT = {"per_day": 400, "per_hour": 95}
 
 
 def grading_purpose_for_tests(timeout_seconds=2.0):
@@ -111,7 +112,8 @@ class GradingFreshLedgerDefaultsTest(RunnerTestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["data"], {
             "enabled": True, "total": TOTAL_DEFAULT,
-            "purposes": {"chat": CHAT_DEFAULT, "analysis": ANALYSIS_DEFAULT, "grading": GRADING_DEFAULT},
+            "purposes": {"chat": CHAT_DEFAULT, "analysis": ANALYSIS_DEFAULT, "grading": GRADING_DEFAULT,
+                         "roadmap": ROADMAP_DEFAULT},
             "changed_at": None, "changed_by": None})
 
     def test_new_ledger_usage_shows_the_defaults(self):
@@ -119,11 +121,12 @@ class GradingFreshLedgerDefaultsTest(RunnerTestCase):
         self.assertEqual(usage["total"], dict(TOTAL_DEFAULT, today=0, last_hour=0))
         self.assertEqual(usage["purposes"], {"chat": dict(CHAT_DEFAULT, today=0, last_hour=0),
                                              "analysis": dict(ANALYSIS_DEFAULT, today=0, last_hour=0),
-                                             "grading": dict(GRADING_DEFAULT, today=0, last_hour=0)})
+                                             "grading": dict(GRADING_DEFAULT, today=0, last_hour=0),
+                                             "roadmap": dict(ROADMAP_DEFAULT, today=0, last_hour=0)})
 
 
 class GradingDefaultLimitsEnforcedTest(GradingTestCase):
-    """처음 만든 장부의 기본값이 실제로 막는 자리 — 전체(시간당 80)는 몫의 합(60 + 10 + 10) 이상이다."""
+    """처음 만든 장부의 기본값이 실제로 막는 자리 — 전체(시간당 95)는 몫의 합(60 + 10 + 10, roadmap 15) 이상이다."""
     raise_limits_in_setup = False
 
     def assert_rejected_at(self, result, scope, window, limit):
@@ -150,8 +153,11 @@ class GradingDefaultLimitsEnforcedTest(GradingTestCase):
         for index in range(10):
             self.assertEqual(self.run_claude(purpose="analysis")[0], 200,
                              f"grading · chat 이 몫을 다 쓴 뒤 analysis {index + 1}번째가 거절됐다(합계에 막혔다)")
-        self.assert_rejected_at(self.run_claude(purpose="analysis"), "total", "hour", 80)
+        # 셋이 몫을 다 써도 막는 것은 저마다의 몫이고 전체에는 roadmap 의 몫(15)이 남는다
+        # — 네 몫을 다 쓴 뒤 전체가 막는 것은 test_roadmap_purpose 가 본다
+        self.assert_rejected_at(self.run_claude(purpose="analysis"), "analysis", "hour", 10)
         self.assertEqual(self.started_count(), 80)
+        self.assertEqual(self.usage()["total"], dict(TOTAL_DEFAULT, today=80, last_hour=80))
 
 
 # --- 3. 이미 있는 장부(grading 의 줄이 없는 — 지금 운영의 꼴) ---
@@ -208,7 +214,7 @@ class GradingLedgerMigrationTest(GradingTestCase):
 
 
 class GradingLedgerWithOldDefaultTotalTest(GradingTestCase):
-    """손대지 않은 앞 판의 장부(전체도 옛 기본값 30 · 10, 바꾼 사람 없음) — 전체를 새 기본값 360 · 80 으로 덮어쓰지 않는다."""
+    """손대지 않은 앞 판의 장부(전체도 옛 기본값 30 · 10, 바꾼 사람 없음) — 전체를 새 기본값 400 · 95 로 덮어쓰지 않는다."""
     raise_limits_in_setup = False
 
     def purposes_for_test(self):
