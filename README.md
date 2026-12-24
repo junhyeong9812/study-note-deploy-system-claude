@@ -124,7 +124,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
   2. 없으면 `result` 의 글 전체(앞뒤 공백 제외)가 JSON 객체 하나이거나, 그것을 바깥에서 정확히 한 겹 싼 코드 울타리(```` ```json ```` 또는 ```` ``` ````)다. 울타리 앞뒤의 다른 글 · 울타리 둘 · 겹 울타리 · 닫히지 않은 울타리 · 객체 둘은 거절한다.
 - 같은 칸이 두 번 나오면 거절한다.
 - 글 칸(`cause` · `remedy` · `evidence` 의 항목)은 보이는 글자가 하나라도 있어야 한다 — 유니코드 범주 공백(Z*) · 제어(Cc) · 서식(Cf)만이면 거절한다(섞여 있으면 다듬지 않고 그대로). claude 에 주는 스키마(`pattern: \S`)는 그대로이고 실행 자리의 검증이 더 엄격할 뿐이다.
-- UTF-8 로 쓸 수 없는 글(짝 없는 서로게이트)이 든 답은 거절한다 — 분석은 `invalid_answer`, 채팅의 `result` 글은 502 `bad_output`(둘 다 `failed` 로 센다). 아주 깊게 겹쳐 봉투를 읽지 못하는 출력은 분석 · 채팅 모두 502 `bad_output` 이다.
+- UTF-8 로 쓸 수 없는 글(짝 없는 서로게이트)이 든 답은 거절한다 — 분석과 수정은 `invalid_answer`, 채팅의 `result` 글은 502 `bad_output`(둘 다 `failed` 로 센다). 아주 깊게 겹쳐 봉투를 읽지 못하는 출력은 분석 · 수정 · 채팅 모두 502 `bad_output` 이다.
 - 꼴이 틀리면 고쳐 쓰지도 잘라 내지도 않고 502 `invalid_answer` — `claude` 는 이미 돌았으니 장부에는 `failed` 로 센다. 맞으면 `data` 는 `{answer, purpose, request_id, duration_ms, usage}` 이고(`text` · `truncated` 없음), `answer` 에는 검증된 다섯 칸만 싣는다(봉투의 `session_id` · 비용 · `result` 의 글은 싣지 않는다).
 - 글의 내용(마크다운 · HTML · 제어 문자)은 그대로 넘긴다 — 이스케이프는 보이는 쪽의 일이다. 권하는 조치는 목록의 값일 뿐이고 실행 자리는 아무것도 실행하지 않는다.
 - 사용량은 전체와 `analysis` 의 몫에서 함께 센다. `PUT /limits` 는 용도 표의 용도를 모두 보내야 한다.
@@ -159,7 +159,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 ### 로그
 
-호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal` · `token_missing`(넘겨야 했는데 구독 토큰이 없을 때). 성공에는 없다). 운영자는 분석에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 칸의 차례는 `purpose=` · `result=` · `error=` · `duration_ms=` · 사용량의 수 · `path=` · `fallback=` · `ledger=unfinished` 다(없는 칸은 건너뛴다). API 키가 있으면 `claude` 를 띄운 호출의 줄에 `path=api|subscription`(결과를 낸 길)과, 그 호출에서 넘겼으면 `fallback=api_key_rejected|api_credit_exhausted` 가 붙는다 — 키가 없으면 두 칸 모두 없다. 부른 뒤 장부를 고치지 못하면 줄의 맨 끝에 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다). `claude` 의 오류 칸 · 글은 적지 않는다.
+호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal` · `token_missing`(넘겨야 했는데 구독 토큰이 없을 때). 성공에는 없다). 운영자는 분석이나 수정에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 칸의 차례는 `purpose=` · `result=` · `error=` · `duration_ms=` · 사용량의 수 · `path=` · `fallback=` · `ledger=unfinished` 다(없는 칸은 건너뛴다). API 키가 있으면 `claude` 를 띄운 호출의 줄에 `path=api|subscription`(결과를 낸 길)과, 그 호출에서 넘겼으면 `fallback=api_key_rejected|api_credit_exhausted` 가 붙는다 — 키가 없으면 두 칸 모두 없다. 부른 뒤 장부를 고치지 못하면 줄의 맨 끝에 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다). `claude` 의 오류 칸 · 글은 적지 않는다.
 
 헬스의 상태가 바뀔 때만 그 호출의 `run` 줄 뒤에 한 줄 — 이어지는 실패가 3 에 닿은 호출은 `요청ID:claude-runner:health claude_failing consecutive_failures=3`, 3 이상에서 성공한 호출은 `요청ID:claude-runner:health recovered after=<풀리기 전의 수>`. 4번째 이후의 실패 · 3 에 닿지 않은 채의 성공 · 헬스 요청은 줄을 쓰지 않는다.
 
@@ -178,7 +178,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 | `CLAUDE_RUNNER_HOST` | `0.0.0.0` | 서버가 듣는 주소(컨테이너 안) |
 | `CLAUDE_RUNNER_PORT` | `15200` | 서버가 듣는 포트 — `0` 이면 빈 포트(시작 로그 `-:claude-runner:startup listening port=<실제 포트>`) |
 | `CLAUDE_RUNNER_USER_ID` · `CLAUDE_RUNNER_GROUP_ID` | `10001` | root 로 뜬 서버가 내려갈 uid · gid — 0 · 음수 · 정수가 아닌 값이면 뜨지 않는다 |
-| `CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT` | `on` | `off` 면 분석과 수정에 `--json-schema` 를 주지 않는다(인자가 `chat` 과 같아지고 답은 `result` 글에서 읽는다 — 검증은 같다). 도구를 끈 채로 스키마 인자가 동작하지 않는 `claude` 판이면 끈다 — **실제 `claude` 로 확인하지 못한 가정이다**(토큰을 둔 뒤 실제 분석에서 `invalid_answer` 만 나오면 끈다). 없거나 빈 값은 `on`, 그 밖의 값이면 뜨지 않는다. 요청의 몸으로는 바꾸지 못한다 |
+| `CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT` | `on` | `off` 면 분석과 수정에 `--json-schema` 를 주지 않는다(인자가 `chat` 과 같아지고 답은 `result` 글에서 읽는다 — 검증은 같다). 도구를 끈 채로 스키마 인자가 동작하지 않는 `claude` 판이면 끈다 — **실제 `claude` 로 확인하지 못한 가정이다**(토큰을 둔 뒤 실제 분석이나 수정에서 `invalid_answer` 만 나오면 끈다). 없거나 빈 값은 `on`, 그 밖의 값이면 뜨지 않는다. 요청의 몸으로는 바꾸지 못한다 |
 | `LOG_REDIS_URL` | (빈 글자) | 로그 중앙 큐(`redis://host[:port]` — 인증 · TLS · DB 번호 없이). 있으면 로그 줄을 표준 출력에 더해 Redis Stream 에도 넣는다(아래 "로그"). 비우면 표준 출력에만 |
 | `LOG_STREAM` | `logs` | 로그를 넣을 스트림 이름 |
 | `SERVER_NAME` | `claude-runner` | 로그 줄의 가운데 칸(서비스 이름). compose 는 `claude-runner` 로 정해 넘긴다 — 서버의 `.env` 로는 바꾸지 못하고, compose 밖에서 띄울 때만 환경의 값을 읽는다 |
