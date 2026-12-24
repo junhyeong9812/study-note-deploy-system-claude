@@ -13,9 +13,10 @@ from tests.runner_test_case import REPOSITORY_DIRECTORY
 
 
 class PurposeTableTest(unittest.TestCase):
-    def test_purposes_are_chat_analysis_grading_and_roadmap(self):
-        self.assertEqual(set(PURPOSES), {"chat", "analysis", "grading", "roadmap"},
-                         "용도는 chat 과 analysis(⑫ 12-3) 와 grading(학습 흐름의 채점 제안) 과 roadmap(로드맵 에이전트) 이다")
+    def test_purposes_are_chat_analysis_grading_roadmap_and_practice_review(self):
+        self.assertEqual(set(PURPOSES), {"chat", "analysis", "grading", "roadmap", "practice_review"},
+                         "용도는 chat 과 analysis(⑫ 12-3) 와 grading(학습 흐름의 채점 제안) 과 roadmap(로드맵 에이전트) 과 "
+                         "practice_review(실습 제출의 의견) 이다")
 
     def test_purpose_names_fit_what_the_admin_reads(self):
         # 어드민은 용도의 목록을 실행 자리의 응답에서 읽고 이름의 꼴과 개수만 본다(⑪-4a)

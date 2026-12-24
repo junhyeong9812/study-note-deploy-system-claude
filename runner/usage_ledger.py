@@ -12,9 +12,9 @@ from datetime import timedelta, timezone
 SEOUL = timezone(timedelta(hours=9))
 TOTAL_SCOPE = "total"
 # 처음 상한(하루 · 시간당) — 표에 없는 용도는 DEFAULT_LIMIT. 전체는 서버가 아는 용도와 상관없이 같은 값이고
-# 몫의 합(300 + 30 + 30 + 40 · 60 + 10 + 10 + 15) 이상이다
+# 몫의 합(300 + 30 + 30 + 40 + 30 · 60 + 10 + 10 + 15 + 10) 이상이다
 DEFAULT_LIMIT = (30, 10)
-DEFAULT_LIMITS = {TOTAL_SCOPE: (400, 95), "grading": (300, 60), "roadmap": (40, 15)}
+DEFAULT_LIMITS = {TOTAL_SCOPE: (430, 105), "grading": (300, 60), "roadmap": (40, 15)}
 # running 도 센다 — 끝나기 전에 서버가 죽어도 그 호출은 구독 한도를 썼다(다시 뜨면 interrupted 로 고쳐 그대로 센다)
 COUNTED_RESULTS = ("running", "succeeded", "failed", "timed_out", "interrupted")
 RECENT_ROWS = 50
