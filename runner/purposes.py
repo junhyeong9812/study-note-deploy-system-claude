@@ -29,4 +29,8 @@ PURPOSES: dict = {
     # 채점 제안 — 값은 chat 과 같고 이름만 다르다(한도를 chat 과 따로 세려고)
     "grading": Purpose(name="grading", model="sonnet", timeout_seconds=120,
                        max_prompt_characters=60_000, max_answer_characters=20_000, output_format="json"),
+    # 로드맵 에이전트 — 크기 상한은 backend 의 것(프롬프트 24,000 · 본문 4,000자)보다 넓다. 답은 뒤를 자르는데
+    # 추천 줄이 마지막 줄이라, 같은 값으로 두면 긴 답에서 추천이 사라진다
+    "roadmap": Purpose(name="roadmap", model="sonnet", timeout_seconds=60,
+                       max_prompt_characters=30_000, max_answer_characters=8_000, output_format="json"),
 }
