@@ -44,7 +44,7 @@ class RunnerConfig:
     # root 로 뜬 서버가 포트를 열기 전에 내려갈 사용자 · 그룹
     run_as_user_id: int = DEFAULT_RUN_AS_ID
     run_as_group_id: int = DEFAULT_RUN_AS_ID
-    # 분석에 --json-schema 를 주는가 — 도구를 끈 채로 스키마 인자가 동작하지 않는 claude 판이면 운영자가 끈다
+    # 답의 꼴이 정해진 용도(분석 · 수정)에 --json-schema 를 주는가 — 도구를 끈 채로 스키마 인자가 동작하지 않는 claude 판이면 운영자가 끈다
     analysis_schema_argument: bool = True
 
     @classmethod

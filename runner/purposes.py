@@ -2,9 +2,11 @@
 
 호출하는 쪽은 용도 이름만 고른다 — 이 값들을 요청으로 바꾸는 길은 없다.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from runner.analysis_answer import ANALYSIS_ANSWER_SCHEMA
+from runner.fix_answer import FIX_ANSWER_SCHEMA, fields_fit_decision
 
 
 @dataclass(frozen=True)
@@ -17,6 +19,8 @@ class Purpose:
     output_format: str          # "json" | "text"
     # 답의 꼴(스키마) — 있으면 claude 에 --json-schema 로 주고(설정으로 끌 수 있다) 돌아온 답을 검증해 돌려준다
     answer_schema: dict = None
+    # 스키마가 말하지 못하는 칸끼리의 규칙 — 스키마를 지난 답을 받아 맞으면 참
+    answer_check: Callable = None
 
 
 PURPOSES: dict = {
@@ -37,4 +41,9 @@ PURPOSES: dict = {
     # 뒤가 잘리면 통째로 못 쓴다: 가장 긴 꼴(글 칸 4,920자 + 칸 이름 · 경로 · 이스케이프)보다 넉넉히 둔다
     "practice_review": Purpose(name="practice_review", model="sonnet", timeout_seconds=50,
                                max_prompt_characters=48_000, max_answer_characters=20_000, output_format="json"),
+    # 문제의 수정안(어드민의 "수정하기") — analysis 와 같은 길. 답은 자르지 않고 스키마가 칸마다 막는다
+    # (max_answer_characters 는 쓰이지 않는다 — 글 칸의 상한의 합을 적어 둔다)
+    "fix": Purpose(name="fix", model="sonnet", timeout_seconds=300,
+                   max_prompt_characters=60_000, max_answer_characters=176_000, output_format="json",
+                   answer_schema=FIX_ANSWER_SCHEMA, answer_check=fields_fit_decision),
 }

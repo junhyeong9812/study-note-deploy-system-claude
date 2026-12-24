@@ -189,8 +189,8 @@ def read_output(output, purpose):
             return ClaudeResult(result="failed", error_code="claude_failed")
         if purpose.answer_schema is not None:
             # 꼴이 틀리면 고쳐 쓰지 않고 거절 — claude 는 이미 돌았으니 failed 로 센다
-            answer = read_answer(document)
-            if answer is None:
+            answer = read_answer(document, purpose.answer_schema)
+            if answer is None or (purpose.answer_check is not None and not purpose.answer_check(answer)):
                 return ClaudeResult(result="failed", error_code="invalid_answer")
             return ClaudeResult(result="succeeded", answer=answer, usage=read_usage(document.get("usage")))
         # UTF-8 로 쓸 수 없는 글(짝 없는 서로게이트)은 응답을 쓸 때 깨진다 — 받지 않는다

@@ -1,4 +1,4 @@
-"""분석의 답 — 정해진 꼴(스키마)과 그것을 claude 의 출력 봉투에서 읽어 검증하는 일.
+"""분석의 답 — 정해진 꼴(스키마)과 그것을 claude 의 출력 봉투에서 읽어 검증하는 일(수정의 답도 같은 길로 읽는다).
 
 실행 자리는 검증만 한다: 꼴이 틀리면 고쳐 쓰지도 잘라 내지도 않고 None(→ 502 invalid_answer).
 글의 내용(마크다운 · HTML · 제어 문자)은 그대로 둔다 — 이스케이프는 보이는 쪽의 일이다.
@@ -73,11 +73,12 @@ def matches(schema, value):
     if "enum" in schema:
         return value in schema["enum"]
     # pattern("\\S" — 빈칸만은 안 됨)은 claude 에 주는 꼴이고, 여기서는 그보다 엄격하게 보이는 글자가 하나라도 있는지 본다
-    return schema["minLength"] <= len(value) <= schema["maxLength"] and has_visible_character(value)
+    return (schema["minLength"] <= len(value) <= schema["maxLength"]
+            and ("pattern" not in schema or has_visible_character(value)))
 
 
-def read_answer(document):
-    """봉투(dict)에서 답을 읽어 검증한다 — 맞으면 다섯 칸의 dict, 틀리면 None.
+def read_answer(document, schema):
+    """봉투(dict)에서 답을 읽어 스키마로 검증한다 — 맞으면 그 칸들의 dict, 틀리면 None.
 
     structured_output 이 있고 null 이 아니면 그것이 답이다(틀려도 result 로 구제하지 않는다).
     없으면 result 의 글 전체(앞뒤 공백 제외)가 JSON 객체 하나이거나, 그것을 한 겹 싼 코드 울타리.
@@ -93,6 +94,6 @@ def read_answer(document):
             answer = parse_json(fence.group(1) if fence else text)
         except (ValueError, RecursionError):
             return None
-    if not matches(ANALYSIS_ANSWER_SCHEMA, answer):
+    if not matches(schema, answer):
         return None
-    return {name: answer[name] for name in ANALYSIS_ANSWER_SCHEMA["required"]}
+    return {name: answer[name] for name in schema["required"]}
