@@ -1,7 +1,7 @@
 """용도 roadmap(학습 화면의 로드맵 에이전트) — chat 과 같은 인자 · 응답 꼴로 부르되 시간 · 크기 상한과 한도가 따로다.
 
 - 용도 표: 모델 sonnet · 시간 상한 60초 · 프롬프트 3만 자 · 답 8천 자 · 출력 꼴 json(답의 스키마 없음).
-- 한도: 처음 만든 장부는 roadmap 하루 40 · 시간당 15, 전체 400 · 95(네 용도의 몫의 합 이상).
+- 한도: 처음 만든 장부는 roadmap 하루 40 · 시간당 15, 전체 430 · 105(다섯 용도의 몫의 합 이상).
 - 이미 있는 장부(용도 셋)로 뜨면 roadmap 의 줄만 기본값으로 한 번 더한다 — 전체를 비롯한 나머지는 그대로.
 - PUT /limits 에 roadmap 이 빠지면 422 invalid_limits.
 """
@@ -92,7 +92,7 @@ class RoadmapDefaultLimitsEnforcedTest(RoadmapTestCase):
         self.assert_rejected_at(self.ask(), "roadmap", "day", 40)
         self.assertEqual(self.started_count(), 40)
 
-    def test_every_purpose_can_use_its_whole_share_and_then_the_total_blocks(self):
+    def test_four_purposes_can_use_their_whole_shares(self):
         # chat 의 꼴과 analysis 가 함께 읽는 출력 — 봉투의 result 와 structured_output
         from tests.test_analysis_purpose import VALID_ANSWER, envelope
         self.set_raw_output(envelope(result="답", structured_output=VALID_ANSWER))
@@ -102,8 +102,8 @@ class RoadmapDefaultLimitsEnforcedTest(RoadmapTestCase):
             self.assert_rejected_at(self.run_claude(purpose=purpose), purpose, "hour", share)
         for index in range(10):
             self.assertEqual(self.run_claude(purpose="analysis")[0], 200, f"analysis {index + 1}번째가 거절됐다")
-        # 네 몫의 합이 전체의 시간당 상한과 같다 — 다 쓴 뒤에는 전체가 막는다
-        self.assert_rejected_at(self.run_claude(purpose="analysis"), "total", "hour", 95)
+        # 넷이 몫을 다 써도 전체에는 practice_review 의 몫(10)이 남는다 — 전체가 막는 것은 test_practice_review_purpose 가 본다
+        self.assert_rejected_at(self.run_claude(purpose="analysis"), "analysis", "hour", 10)
         self.assertEqual(self.started_count(), 95)
 
 
@@ -125,7 +125,7 @@ class RoadmapLedgerMigrationTest(RoadmapTestCase):
         self.restart_server()
 
     def test_only_the_roadmap_row_is_added(self):
-        # 전체 360 · 80 도 새 기본값 400 · 95 로 바뀌지 않는다
+        # 전체 360 · 80 도 새 기본값 430 · 105 로 바뀌지 않는다
         self.assertEqual(self.get_limits(),
                          dict(self.before, purposes=dict(self.before["purposes"], roadmap=ROADMAP_DEFAULT)))
 

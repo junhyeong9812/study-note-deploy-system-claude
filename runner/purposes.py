@@ -33,4 +33,8 @@ PURPOSES: dict = {
     # 추천 줄이 마지막 줄이라, 같은 값으로 두면 긴 답에서 추천이 사라진다
     "roadmap": Purpose(name="roadmap", model="sonnet", timeout_seconds=60,
                        max_prompt_characters=30_000, max_answer_characters=8_000, output_format="json"),
+    # 채점된 실습 제출에 주는 의견 — backend 의 기한(55초)보다 먼저 끝나 자리를 놓는다. 답은 JSON 객체 하나라
+    # 뒤가 잘리면 통째로 못 쓴다: 가장 긴 꼴(글 칸 4,920자 + 칸 이름 · 경로 · 이스케이프)보다 넉넉히 둔다
+    "practice_review": Purpose(name="practice_review", model="sonnet", timeout_seconds=50,
+                               max_prompt_characters=48_000, max_answer_characters=20_000, output_format="json"),
 }
