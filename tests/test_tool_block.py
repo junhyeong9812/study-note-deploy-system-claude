@@ -78,6 +78,17 @@ class RoadmapFixedArgumentsTest(FixedArgumentsTest):
         self.assertEqual(payload["data"]["purpose"], "roadmap")
 
 
+class PracticeReviewFixedArgumentsTest(FixedArgumentsTest):
+    """위의 검사를 모두 용도 practice_review 로 한 번 더."""
+
+    def run_claude(self, prompt="hello", purpose="practice_review", **options):
+        return super().run_claude(prompt, purpose, **options)
+
+    def test_these_checks_call_the_practice_review_purpose(self):
+        _, payload, _ = self.run_and_get_record()
+        self.assertEqual(payload["data"]["purpose"], "practice_review")
+
+
 class CallerCannotChooseArgumentsTest(RunnerTestCase):
     def test_argument_like_fields_in_body_are_rejected_without_calling_claude(self):
         for field, value in (("model", "opus"), ("tools", "Bash"), ("args", ["--settings", "{}"]),
