@@ -12,15 +12,15 @@
 
 ## 처음 상한 (`runner/usage_ledger.py` 의 `prepare`)
 
-- 새 장부: 전체 하루 **430** · 시간당 **105**, `chat` 30 · 10, `analysis` 30 · 10, `grading` **300** · **60**, `roadmap` 40 · 15, `practice_review` 30 · 10, 켬, 바꾼 사람 · 시각 `null`.
-- 전체의 기본값은 서버가 아는 용도와 상관없이 430 · 105 다(테스트가 띄우는 `chat` 하나뿐인 서버도 같다 — 아래 "고친 기존 단언").
-- 전체의 기본값은 몫의 합(300 + 30 + 30 + 40 + 30 · 60 + 10 + 10 + 15 + 10) 이상이다 — grading 이 자기 몫을 다 써도 chat · analysis 는 자기 몫을 다 쓴다(합계에 막히지 않는다).
-- 기본값만으로 grading 61번째(한 시간 안)는 429 `limit_reached`(`scope: grading` · `window: hour` · `limit: 60`), 그 뒤 chat 10건은 받고 11번째는 `scope: chat` · `limit: 10`, analysis 10건도 받고 그다음은 `scope: analysis` · `limit: 10`(전체는 80/105 — 다섯 용도가 몫을 다 쓴 뒤 `scope: total` · `limit: 105` 는 `tests/test_practice_review_purpose.py`).
+- 새 장부: 전체 하루 **435** · 시간당 **107**, `chat` 30 · 10, `analysis` 30 · 10, `grading` **300** · **60**, `roadmap` 40 · 15, `practice_review` 30 · 10, `fix` 5 · 2, 켬, 바꾼 사람 · 시각 `null`.
+- 전체의 기본값은 서버가 아는 용도와 상관없이 435 · 107 다(테스트가 띄우는 `chat` 하나뿐인 서버도 같다 — 아래 "고친 기존 단언").
+- 전체의 기본값은 몫의 합(300 + 30 + 30 + 40 + 30 + 5 · 60 + 10 + 10 + 15 + 10 + 2) 이상이다 — grading 이 자기 몫을 다 써도 chat · analysis 는 자기 몫을 다 쓴다(합계에 막히지 않는다).
+- 기본값만으로 grading 61번째(한 시간 안)는 429 `limit_reached`(`scope: grading` · `window: hour` · `limit: 60`), 그 뒤 chat 10건은 받고 11번째는 `scope: chat` · `limit: 10`, analysis 10건도 받고 그다음은 `scope: analysis` · `limit: 10`(전체는 80/107 — 여섯 용도가 몫을 다 쓴 뒤 `scope: total` · `limit: 107` 은 `tests/test_fix_purpose.py`).
 
 ## 이미 있는 장부 (grading 의 줄이 없는 — 지금 운영의 꼴)
 
 - 뜰 때 `grading` 의 줄만 기본값(300 · 60)으로 **한 번** 더한다(`INSERT OR IGNORE` 와 같은 뜻 — 다시 떠도 줄이 늘지 않고, 사람이 바꾼 grading 의 값도 되돌리지 않는다).
-- 이미 있는 줄은 그대로 — 전체(바꾼 값 50 · 15 도, 옛 기본값 30 · 10 도 430 · 105 로 덮어쓰지 않는다) · `chat` · `analysis` · 켬/끔 · 바꾼 사람 · 시각.
+- 이미 있는 줄은 그대로 — 전체(바꾼 값 50 · 15 도, 옛 기본값 30 · 10 도 435 · 107 로 덮어쓰지 않는다) · `chat` · `analysis` · 켬/끔 · 바꾼 사람 · 시각.
 - 옮긴 장부로 `GET /limits` 200(503 `limits_unavailable` 아님) · `GET /health` 200 `ok` · `GET /usage` 에 grading · `POST /runs` grading 200.
 
 ## 세는 자리
@@ -30,7 +30,7 @@
 
 ## 설정 경로
 
-- `PUT /limits` 의 `purposes` 는 그 서버가 아는 용도 모두여야 한다(이 테스트의 서버는 `chat` · `analysis` · `grading` 셋, 실제 용도 표는 `roadmap` · `practice_review` 까지 다섯) — grading 이 빠지면 422 `invalid_limits`(상한은 그대로).
+- `PUT /limits` 의 `purposes` 는 그 서버가 아는 용도 모두여야 한다(이 테스트의 서버는 `chat` · `analysis` · `grading` 셋, 실제 용도 표는 `roadmap` · `practice_review` · `fix` 까지 여섯) — grading 이 빠지면 422 `invalid_limits`(상한은 그대로).
 - `GET /limits` · `GET /usage` 의 `purposes` 에 `grading` 이 있다(이름의 꼴 `^[a-z][a-z0-9_]{0,31}$` · 용도 1~8개 — 어드민이 읽는 꼴).
 
 ## 고친 기존 단언 (새 기본값 때문에 — 구현 전에는 빨강)
