@@ -20,7 +20,7 @@ MEASURED_PROMPT_LEAD = "아래는 웹 사이트 방문자가 보낸 질문이다
 class FixedArgumentsTest(RunnerTestCase):
     use_real_purposes = True   # 실행 자리의 용도 표 그대로 부른다
 
-    def test_chat_arguments_are_exactly_the_fixed_list(self):
+    def test_arguments_are_exactly_the_fixed_list(self):
         _, _, entry = self.run_and_get_record()
         self.assertEqual(entry["argv"], EXPECTED_CHAT_ARGUMENTS)
 
@@ -65,6 +65,17 @@ class FixedArgumentsTest(RunnerTestCase):
                 self.clear_records()
                 self.assertEqual(entry["argv"], baseline, f"프롬프트 {prompt!r} 이 인자 목록을 바꿨다")
                 self.assert_prompt_went_through_standard_input(entry, prompt)
+
+
+class RoadmapFixedArgumentsTest(FixedArgumentsTest):
+    """위의 검사를 모두 용도 roadmap 으로 한 번 더 — 도구를 모두 끄고 프롬프트는 표준 입력으로만."""
+
+    def run_claude(self, prompt="hello", purpose="roadmap", **options):
+        return super().run_claude(prompt, purpose, **options)
+
+    def test_these_checks_call_the_roadmap_purpose(self):
+        _, payload, _ = self.run_and_get_record()
+        self.assertEqual(payload["data"]["purpose"], "roadmap")
 
 
 class CallerCannotChooseArgumentsTest(RunnerTestCase):
