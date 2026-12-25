@@ -1,6 +1,6 @@
 # study-note-deploy-system-claude
 
-**Claude 실행 자리** — 용도 이름과 프롬프트를 받아 **도구 없는** `claude -p` 를 한 번 돌리고 답을 돌려주며, 호출마다 사용량을 장부에 적고 상한을 지킨다. 로컬 모델(llm)이 꺼졌을 때 주인의 채팅 질문에 대신 답하는 데(⑪), 그리고 공부 대화 · 채점(⑩) · 문제 분석(⑫) · 로드맵 에이전트 · 실습 제출의 의견에 쓴다.
+**Claude 실행 자리** — 용도 이름과 프롬프트를 받아 **도구 없는** `claude -p` 를 한 번 돌리고 답을 돌려주며, 호출마다 사용량을 장부에 적고 상한을 지킨다. 로컬 모델(llm)이 꺼졌을 때 주인의 채팅 질문에 대신 답하는 데(⑪), 그리고 공부 대화 · 채점(⑩) · 문제 분석(⑫) · 로드맵 에이전트 · 실습 제출의 의견 · 문제의 수정안에 쓴다.
 
 ```
 backend ──POST /runs (호출용 비밀값)──────────▶ claude-runner :15200 ──표준 입력──▶ claude -p (도구 없음 · 빈 임시 폴더)
@@ -20,7 +20,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 | 메서드 · 경로 | 인증 머리글 | 성공 | 실패(코드) |
 |---|---|---|---|
-| `POST /runs` | `X-Claude-Runner-Secret` | 200 | 401 `unauthorized` · 411 `length_required` · 400/413 `bad_length` · 422 `invalid_body` · `unknown_field`(`detail`: 칸 이름) · `unknown_purpose` · `empty_prompt` · `prompt_too_long` · `unencodable_prompt` · `invalid_request_id` · 429 `busy` · `disabled` · `limit_reached` · 503 `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable` · 502 `claude_failed` · `bad_output` · `invalid_answer`(분석의 답의 꼴이 틀림) · 504 `timeout` · 500 `internal` |
+| `POST /runs` | `X-Claude-Runner-Secret` | 200 | 401 `unauthorized` · 411 `length_required` · 400/413 `bad_length` · 422 `invalid_body` · `unknown_field`(`detail`: 칸 이름) · `unknown_purpose` · `empty_prompt` · `prompt_too_long` · `unencodable_prompt` · `invalid_request_id` · 429 `busy` · `disabled` · `limit_reached` · 503 `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable` · 502 `claude_failed` · `bad_output` · `invalid_answer`(분석 · 수정의 답의 꼴이 틀림) · 504 `timeout` · 500 `internal` |
 | `GET /usage` | `X-Claude-Runner-Settings-Secret` | 200 | 401 · 503 `ledger_unavailable` |
 | `GET /limits` | `X-Claude-Runner-Settings-Secret` | 200 | 401 · 503 `limits_unavailable` |
 | `PUT /limits` | `X-Claude-Runner-Settings-Secret` | 200(바뀐 값) | 401 · 422 `invalid_body` · `unknown_field` · `invalid_limits` · `invalid_changed_by` · 503 `limits_unavailable` |
@@ -40,10 +40,10 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 { "success": false, "error": { "code": "limit_reached", "scope": "total", "window": "hour", "limit": 10 } }
 
 // PUT /limits — 칸 넷 모두 필요하고 purposes 에는 용도 표의 이름이 모두 있어야 한다(빠지거나 남으면 422 invalid_limits). 상한은 0~1000 의 정수, changed_by 는 앞뒤 공백을 뺀 1~200자(줄바꿈 · 탭 없음)
-{ "enabled": true, "total": { "per_day": 430, "per_hour": 105 },
+{ "enabled": true, "total": { "per_day": 435, "per_hour": 107 },
   "purposes": { "chat": { "per_day": 30, "per_hour": 10 }, "analysis": { "per_day": 30, "per_hour": 10 },
                 "grading": { "per_day": 300, "per_hour": 60 }, "roadmap": { "per_day": 40, "per_hour": 15 },
-                "practice_review": { "per_day": 30, "per_hour": 10 } },
+                "practice_review": { "per_day": 30, "per_hour": 10 }, "fix": { "per_day": 5, "per_hour": 2 } },
   "changed_by": "admin:<계정>" }
 // GET /limits · PUT /limits 의 data — 위 꼴 + "changed_at"(서울 시각) · "changed_by"(처음에는 둘 다 null)
 
@@ -93,6 +93,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 | `grading` | `sonnet` | 120초 | 60,000자 | 20,000자 | `json` |
 | `roadmap` | `sonnet` | 60초 | 30,000자 | 8,000자 | `json` |
 | `practice_review` | `sonnet` | 50초 | 48,000자 | 20,000자 | `json` |
+| `fix` | `sonnet` | 300초 | 60,000자 | 칸마다(아래 스키마) | `json` + `--json-schema` |
 
 - 프롬프트가 상한을 넘으면 자르지 않고 422. 답이 상한을 넘으면 자르고 `truncated: true`.
 - `json`: `claude` 의 출력 `{"type": "result", "is_error": …, "result": "…", "usage": {…}}` 에서 `result` 가 답이고, `usage` 의 네 수(정수가 아니면 `null`, 칸이 없으면 `usage: null`)를 장부에 적는다. 깨졌거나 `result` 가 글이 아니면 502 `bad_output`, `is_error` 가 거짓이 아니면 502 `claude_failed` — 답을 꾸며 내지 않는다. 표준 출력은 읽는 동안 재서 1MiB 를 **넘는 순간** `claude` 의 프로세스 그룹을 끝내고 502 `bad_output`(꼭 1MiB 는 받는다 · 그 호출은 `failed` 로 센다).
@@ -123,14 +124,29 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
   2. 없으면 `result` 의 글 전체(앞뒤 공백 제외)가 JSON 객체 하나이거나, 그것을 바깥에서 정확히 한 겹 싼 코드 울타리(```` ```json ```` 또는 ```` ``` ````)다. 울타리 앞뒤의 다른 글 · 울타리 둘 · 겹 울타리 · 닫히지 않은 울타리 · 객체 둘은 거절한다.
 - 같은 칸이 두 번 나오면 거절한다.
 - 글 칸(`cause` · `remedy` · `evidence` 의 항목)은 보이는 글자가 하나라도 있어야 한다 — 유니코드 범주 공백(Z*) · 제어(Cc) · 서식(Cf)만이면 거절한다(섞여 있으면 다듬지 않고 그대로). claude 에 주는 스키마(`pattern: \S`)는 그대로이고 실행 자리의 검증이 더 엄격할 뿐이다.
-- UTF-8 로 쓸 수 없는 글(짝 없는 서로게이트)이 든 답은 거절한다 — 분석은 `invalid_answer`, 채팅의 `result` 글은 502 `bad_output`(둘 다 `failed` 로 센다). 아주 깊게 겹쳐 봉투를 읽지 못하는 출력은 분석 · 채팅 모두 502 `bad_output` 이다.
+- UTF-8 로 쓸 수 없는 글(짝 없는 서로게이트)이 든 답은 거절한다 — 분석과 수정은 `invalid_answer`, 채팅의 `result` 글은 502 `bad_output`(둘 다 `failed` 로 센다). 아주 깊게 겹쳐 봉투를 읽지 못하는 출력은 분석 · 수정 · 채팅 모두 502 `bad_output` 이다.
 - 꼴이 틀리면 고쳐 쓰지도 잘라 내지도 않고 502 `invalid_answer` — `claude` 는 이미 돌았으니 장부에는 `failed` 로 센다. 맞으면 `data` 는 `{answer, purpose, request_id, duration_ms, usage}` 이고(`text` · `truncated` 없음), `answer` 에는 검증된 다섯 칸만 싣는다(봉투의 `session_id` · 비용 · `result` 의 글은 싣지 않는다).
 - 글의 내용(마크다운 · HTML · 제어 문자)은 그대로 넘긴다 — 이스케이프는 보이는 쪽의 일이다. 권하는 조치는 목록의 값일 뿐이고 실행 자리는 아무것도 실행하지 않는다.
 - 사용량은 전체와 `analysis` 의 몫에서 함께 센다. `PUT /limits` 는 용도 표의 용도를 모두 보내야 한다.
 
+### 수정(`fix`)의 답
+
+어드민의 "수정하기"가 문제의 원인 · 대처법과 소스를 보내면 수정안을 낸다. 인자 · 환경 · 답을 읽는 차례 · 거절(502 `invalid_answer`)은 모두 분석과 같고 스키마만 다르다(`runner/fix_answer.py` 의 `FIX_ANSWER_SCHEMA`). `data` 의 꼴도 같다 — `answer` 에 아래 네 칸이 든다.
+
+| 칸 | 꼴 |
+|---|---|
+| `decision` | `fix` · `no_fix` |
+| `reason` | 글 1~2,000자(보이는 글자가 하나라도 있어야 함) |
+| `edits` | `fix` 면 1~10개, `no_fix` 면 0개. 하나는 `path` 1~200자 · `old_text` 1~8,000자 · `new_text` 0~8,000자(공백뿐이어도 된다) |
+| `new_test` | `fix` 면 1~12,000자이고 보이는 글자가 하나라도 있어야 함, `no_fix` 면 빈 글 |
+
+- 네 칸과 고침의 세 칸 모두 필수이고 모르는 칸은 받지 않는다. 길이는 코드 포인트로 센다.
+- `decision` 에 따라 달라지는 규칙은 claude 에 주는 스키마에 없고 실행 자리가 따로 본다(`fields_fit_decision`).
+- 어드민의 `parseFixAnswer` 가 같은 규칙으로 한 번 더 본다 — 한쪽만 바꾸지 않는다. 경로와 내용의 판정(고쳐도 되는 파일인가 등)은 어드민만 한다. 실행 자리는 아무 파일도 고치지 않는다.
+
 ### 사용량과 상한
 
-- 장부: SQLite 파일 하나(`CLAUDE_RUNNER_LEDGER_PATH`, 컨테이너에서는 볼륨의 `/data/claude-runner.sqlite3`) — 표 `calls`(호출마다 한 줄) · `limits`(전체와 용도별의 하루 · 한 시간) · `limit_settings`(켬/끔 · 바꾼 시각 · 사람). 프롬프트 · 답 · 비밀값은 적지 않는다. 표와 처음 상한(전체 하루 430 · 한 시간 105 — 용도별 몫의 합 이상, `grading` 300 · 60, `roadmap` 40 · 15, 나머지 용도 30 · 10, 켬)은 뜰 때 한 번 만든다 — 이미 있는 줄은 그대로 두고 빠진 줄만 더한다. **이미 있는 장부의 전체 상한은 배포로 바뀌지 않는다**: `practice_review` 가 생기기 전의 장부로 뜨면 `practice_review` 의 줄(30 · 10)만 더해지고 전체는 옛 값(400 · 95 면 그대로)이다. 올리려면 `PUT /limits` 로 바꾼다(전체 430 · 105, `purposes` 에 다섯 모두). 올리지 않아도 `practice_review` 는 옛 전체 안에서 돌지만, 용도들이 몫을 다 쓰기 전에 전체가 먼저 막을 수 있다. 새 용도를 처음 배포하는 차례는 러너 → (전체를 올린다면) `PUT /limits` → 그 용도를 부르는 backend 다.
+- 장부: SQLite 파일 하나(`CLAUDE_RUNNER_LEDGER_PATH`, 컨테이너에서는 볼륨의 `/data/claude-runner.sqlite3`) — 표 `calls`(호출마다 한 줄) · `limits`(전체와 용도별의 하루 · 한 시간) · `limit_settings`(켬/끔 · 바꾼 시각 · 사람). 프롬프트 · 답 · 비밀값은 적지 않는다. 표와 처음 상한(전체 하루 435 · 한 시간 107 — 용도별 몫의 합 이상, `grading` 300 · 60, `roadmap` 40 · 15, `fix` 5 · 2, 나머지 용도 30 · 10, 켬)은 뜰 때 한 번 만든다 — 이미 있는 줄은 그대로 두고 빠진 줄만 더한다. **이미 있는 장부의 전체 상한은 배포로 바뀌지 않는다**: `fix` 가 생기기 전의 장부로 뜨면 `fix` 의 줄(5 · 2)만 더해지고 전체는 옛 값(430 · 105 면 그대로)이다. 올리려면 `PUT /limits` 로 바꾼다(전체 435 · 107, `purposes` 에 여섯 모두). 올리지 않아도 `fix` 는 옛 전체 안에서 돌지만, 용도들이 몫을 다 쓰기 전에 전체가 먼저 막을 수 있다. 새 용도를 처음 배포하는 차례는 러너 → (전체를 올린다면) `PUT /limits` → 그 용도를 부르는 backend 다.
 - 하루는 **서울 자정부터**, 한 시간은 **미끄러지는 60분**(꼭 60분 전의 것은 빠진다). 전체를 먼저, 그다음 용도의 몫을 본다(하루 → 한 시간 차례).
 - 세는 결과: `running` · `succeeded` · `failed` · `timed_out` · `interrupted`(실패 · 시간 초과 · 끊긴 호출도 구독 한도를 쓴다). 목록에만 남고 세지 않는 결과: `limit_reached` · `disabled`. `busy` · `token_missing`(넘겨야 했던 호출 말고) · `claude_unavailable` · 인증 · 본문 거절은 장부에 남지 않는다.
 - 길마다의 수(`paths` — API 키가 있을 때만 · 키가 없으면 칸이 없다): `claude` 를 띄운 줄을 **결과를 낸 길**(`api` · `subscription`)로 센다 — 넘긴 호출은 `subscription` 하나. 세는 결과 · 창은 위와 같다. 길의 칸(`calls.path`)이 없던 앞 판의 장부는 뜰 때 칸을 더하고, 옛 줄은 어느 길로도 세지 않는다. 뜰 때 더하지 못하면(예: 다른 연결이 잠금을 쥠) 시작 로그 `ledger=unavailable` 이 남고 `GET /usage` 는 503 `ledger_unavailable` 이며, 호출마다 줄을 적기 전에 다시 더해 본다 — 더하면 그때부터 낫고, 더하지 못하면 그 호출은 `claude` 를 부르지 않고 503 `ledger_unavailable`.
@@ -143,7 +159,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 
 ### 로그
 
-호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal` · `token_missing`(넘겨야 했는데 구독 토큰이 없을 때). 성공에는 없다). 운영자는 분석에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 칸의 차례는 `purpose=` · `result=` · `error=` · `duration_ms=` · 사용량의 수 · `path=` · `fallback=` · `ledger=unfinished` 다(없는 칸은 건너뛴다). API 키가 있으면 `claude` 를 띄운 호출의 줄에 `path=api|subscription`(결과를 낸 길)과, 그 호출에서 넘겼으면 `fallback=api_key_rejected|api_credit_exhausted` 가 붙는다 — 키가 없으면 두 칸 모두 없다. 부른 뒤 장부를 고치지 못하면 줄의 맨 끝에 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다). `claude` 의 오류 칸 · 글은 적지 않는다.
+호출 한 건에 표준 출력 한 줄 — `요청ID:claude-runner:run purpose=chat result=succeeded duration_ms=8123 input_tokens=11 …`. 실패면 `result=` 바로 뒤에 실패의 코드(응답의 오류 코드와 같은 고정 낱말)가 붙는다 — `… result=failed error=invalid_answer duration_ms=…`(`error=` 는 `bad_output` · `claude_failed` · `invalid_answer` · `timeout` · `internal` · `token_missing`(넘겨야 했는데 구독 토큰이 없을 때). 성공에는 없다). 운영자는 분석이나 수정에 `error=invalid_answer` 만 나오는지 로그로 판단해 스키마 인자를 끌 수 있다. 프롬프트 · 답 · `claude` 의 표준 오류 · 예외 글은 적지 않는다. 결과는 장부의 결과에 더해 `busy` · `token_missing` · `claude_unavailable` · `limits_unavailable` · `ledger_unavailable`. 칸의 차례는 `purpose=` · `result=` · `error=` · `duration_ms=` · 사용량의 수 · `path=` · `fallback=` · `ledger=unfinished` 다(없는 칸은 건너뛴다). API 키가 있으면 `claude` 를 띄운 호출의 줄에 `path=api|subscription`(결과를 낸 길)과, 그 호출에서 넘겼으면 `fallback=api_key_rejected|api_credit_exhausted` 가 붙는다 — 키가 없으면 두 칸 모두 없다. 부른 뒤 장부를 고치지 못하면 줄의 맨 끝에 `ledger=unfinished` 가 붙는다(그 줄은 장부에 `running` 으로 남아 계속 센다). `claude` 의 오류 칸 · 글은 적지 않는다.
 
 헬스의 상태가 바뀔 때만 그 호출의 `run` 줄 뒤에 한 줄 — 이어지는 실패가 3 에 닿은 호출은 `요청ID:claude-runner:health claude_failing consecutive_failures=3`, 3 이상에서 성공한 호출은 `요청ID:claude-runner:health recovered after=<풀리기 전의 수>`. 4번째 이후의 실패 · 3 에 닿지 않은 채의 성공 · 헬스 요청은 줄을 쓰지 않는다.
 
@@ -162,7 +178,7 @@ admin   ──GET /usage · GET/PUT /limits (설정용)─▶        │
 | `CLAUDE_RUNNER_HOST` | `0.0.0.0` | 서버가 듣는 주소(컨테이너 안) |
 | `CLAUDE_RUNNER_PORT` | `15200` | 서버가 듣는 포트 — `0` 이면 빈 포트(시작 로그 `-:claude-runner:startup listening port=<실제 포트>`) |
 | `CLAUDE_RUNNER_USER_ID` · `CLAUDE_RUNNER_GROUP_ID` | `10001` | root 로 뜬 서버가 내려갈 uid · gid — 0 · 음수 · 정수가 아닌 값이면 뜨지 않는다 |
-| `CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT` | `on` | `off` 면 분석에 `--json-schema` 를 주지 않는다(인자가 `chat` 과 같아지고 답은 `result` 글에서 읽는다 — 검증은 같다). 도구를 끈 채로 스키마 인자가 동작하지 않는 `claude` 판이면 끈다 — **실제 `claude` 로 확인하지 못한 가정이다**(토큰을 둔 뒤 실제 분석에서 `invalid_answer` 만 나오면 끈다). 없거나 빈 값은 `on`, 그 밖의 값이면 뜨지 않는다. 요청의 몸으로는 바꾸지 못한다 |
+| `CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT` | `on` | `off` 면 분석과 수정에 `--json-schema` 를 주지 않는다(인자가 `chat` 과 같아지고 답은 `result` 글에서 읽는다 — 검증은 같다). 도구를 끈 채로 스키마 인자가 동작하지 않는 `claude` 판이면 끈다 — **실제 `claude` 로 확인하지 못한 가정이다**(토큰을 둔 뒤 실제 분석이나 수정에서 `invalid_answer` 만 나오면 끈다). 없거나 빈 값은 `on`, 그 밖의 값이면 뜨지 않는다. 요청의 몸으로는 바꾸지 못한다 |
 | `LOG_REDIS_URL` | (빈 글자) | 로그 중앙 큐(`redis://host[:port]` — 인증 · TLS · DB 번호 없이). 있으면 로그 줄을 표준 출력에 더해 Redis Stream 에도 넣는다(아래 "로그"). 비우면 표준 출력에만 |
 | `LOG_STREAM` | `logs` | 로그를 넣을 스트림 이름 |
 | `SERVER_NAME` | `claude-runner` | 로그 줄의 가운데 칸(서비스 이름). compose 는 `claude-runner` 로 정해 넘긴다 — 서버의 `.env` 로는 바꾸지 못하고, compose 밖에서 띄울 때만 환경의 값을 읽는다 |
@@ -227,8 +243,8 @@ bash scripts/container-check.sh <이미지>    # 주어진 이미지를 검사�
 ## 알려진 한계
 
 - 응답의 직렬화가 실패하면(마지막 방어선 — 위의 검증이 앞에서 막는다) 500 `internal` 과 `internal_error` 로그 한 줄로 답하지만, 장부는 이미 쓴 뒤라 그 호출은 `succeeded` 로 남는다 — 장부를 고쳐 쓰지 않는다.
-- **분석 한 번이 240초까지 채팅을 막는다** — 동시에 한 건이라 분석이 도는 동안의 채팅은 기다리지 않고 429 `busy` 다(대기열 · 우선순위는 두지 않는다). 로드맵은 60초, 실습의 의견은 50초까지 막는다. 채팅은 "잠시 후 다시"를 보고 다시 물으면 되지만, 그 사이에 낸 채점 제안은 backend 가 거절(`busy`)을 저장해 두어 그 시도에서는 다시 부르지 않는다(직접 확정으로 남는다).
-- 분석의 `--json-schema` 가 도구를 모두 끈 이 판(2.1.331)의 `claude` 에서 `structured_output` 을 채우는지는 실제로 재지 않았다 — 비어 오면 `result` 글에서 읽고, 그래도 안 되면 `CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT=off`.
+- **분석 한 번이 240초, 수정 한 번이 300초까지 채팅을 막는다** — 동시에 한 건이라 분석이 도는 동안의 채팅은 기다리지 않고 429 `busy` 다(대기열 · 우선순위는 두지 않는다). 로드맵은 60초, 실습의 의견은 50초까지 막는다. 채팅은 "잠시 후 다시"를 보고 다시 물으면 되지만, 그 사이에 낸 채점 제안은 backend 가 거절(`busy`)을 저장해 두어 그 시도에서는 다시 부르지 않는다(직접 확정으로 남는다).
+- 분석 · 수정의 `--json-schema` 가 도구를 모두 끈 이 판(2.1.331)의 `claude` 에서 `structured_output` 을 채우는지는 실제로 재지 않았다 — 비어 오면 `result` 글에서 읽고, 그래도 안 되면 `CLAUDE_RUNNER_ANALYSIS_SCHEMA_ARGUMENT=off`.
 
 - **실제 `claude` 로 아직 재지 않은 것**(사용자의 토큰이 필요하다): 토큰의 환경 변수 이름(`CLAUDE_CODE_OAUTH_TOKEN`)으로 컨테이너 안에서 로그인되는가 · `--model sonnet` · `--output-format json` 의 `usage` 칸 · 한도에 닿았을 때와 토큰이 만료됐을 때의 출력 · **API 크레딧이 바닥났을 때의 출력**(넘김의 400 + "credit balance is too low" · 402 는 문서의 꼴이다 — 틀린 키의 401 만 11-27 에 실측). 그 전까지의 계약은 가짜 `claude`(`tests/fake_claude.py`)로 고정했다. 도구 없음의 실측은 `tools/claude-bridge` 에서 같은 판(2.1.331)으로 PC 에서 한 것이다 — 컨테이너 안에서 다시 잰다.
 - 관리(조직) 정책 설정과 관리 플러그인의 훅은 `--safe-mode` · `--restricted` 로 꺼지지 않는다(도움말). 이 컨테이너에는 둘 다 없다.

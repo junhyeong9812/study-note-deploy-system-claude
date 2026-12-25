@@ -499,7 +499,7 @@ class AnalysisFreshLedgerDefaultsTest(AnalysisTestCase):
     def test_new_ledger_gives_analysis_the_same_default_as_chat(self):
         status, payload = self.settings_request("GET", "/limits")
         self.assertEqual(status, 200, payload)
-        self.assertEqual(payload["data"]["total"], {"per_day": 430, "per_hour": 105})
+        self.assertEqual(payload["data"]["total"], {"per_day": 435, "per_hour": 107})
         self.assertEqual(payload["data"]["purposes"], {"chat": DEFAULT_PAIR, "analysis": DEFAULT_PAIR})
 
 

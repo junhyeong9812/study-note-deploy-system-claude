@@ -1,7 +1,7 @@
 """용도 practice_review(채점된 실습 제출에 주는 의견) — chat 과 같은 인자 · 응답 꼴로 부르되 시간 · 크기 상한과 한도가 따로다.
 
 - 용도 표: 모델 sonnet · 시간 상한 50초(backend 의 55초보다 먼저) · 프롬프트 4만 8천 자 · 답 2만 자 · 출력 꼴 json(답의 스키마 없음).
-- 한도: 처음 만든 장부는 practice_review 하루 30 · 시간당 10, 전체 430 · 105(다섯 용도의 몫의 합 이상).
+- 한도: 처음 만든 장부는 practice_review 하루 30 · 시간당 10, 전체 435 · 107(여섯 용도의 몫의 합 이상).
 - 이미 있는 장부(용도 넷)로 뜨면 practice_review 의 줄만 기본값으로 한 번 더한다 — 전체를 비롯한 나머지는 그대로.
 - PUT /limits 에 practice_review 가 빠지면 422 invalid_limits.
 """
@@ -106,7 +106,7 @@ class PracticeReviewDefaultLimitsEnforcedTest(PracticeReviewTestCase):
         self.assert_rejected_at(self.ask(), "practice_review", "day", 30)
         self.assertEqual(self.started_count(), 30)
 
-    def test_every_purpose_can_use_its_whole_share_and_then_the_total_blocks(self):
+    def test_five_purposes_can_use_their_whole_shares(self):
         # chat 의 꼴과 analysis 가 함께 읽는 출력 — 봉투의 result 와 structured_output
         self.set_raw_output(envelope(result="답", structured_output=VALID_ANSWER))
         for purpose, share in (("practice_review", 10), ("roadmap", 15), ("grading", 60), ("chat", 10)):
@@ -115,8 +115,8 @@ class PracticeReviewDefaultLimitsEnforcedTest(PracticeReviewTestCase):
             self.assert_rejected_at(self.run_claude(purpose=purpose), purpose, "hour", share)
         for index in range(10):
             self.assertEqual(self.run_claude(purpose="analysis")[0], 200, f"analysis {index + 1}번째가 거절됐다")
-        # 다섯 몫의 합이 전체의 시간당 상한과 같다 — 다 쓴 뒤에는 전체가 막는다
-        self.assert_rejected_at(self.run_claude(purpose="analysis"), "total", "hour", 105)
+        # 다섯이 몫을 다 써도 전체에는 fix 의 몫(2)이 남는다 — 전체가 막는 것은 test_fix_purpose 가 본다
+        self.assert_rejected_at(self.run_claude(purpose="analysis"), "analysis", "hour", 10)
         self.assertEqual(self.started_count(), 105)
 
 
@@ -138,7 +138,7 @@ class PracticeReviewLedgerMigrationTest(PracticeReviewTestCase):
         self.restart_server()
 
     def test_only_the_practice_review_row_is_added(self):
-        # 전체 400 · 95 도 새 기본값 430 · 105 로 바뀌지 않는다
+        # 전체 400 · 95 도 새 기본값 435 · 107 로 바뀌지 않는다
         self.assertEqual(self.get_limits(), dict(
             self.before, purposes=dict(self.before["purposes"], practice_review=PRACTICE_REVIEW_DEFAULT)))
 
